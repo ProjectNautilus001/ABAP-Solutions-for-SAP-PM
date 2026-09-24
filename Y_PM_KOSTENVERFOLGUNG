@@ -1,0 +1,727 @@
+*&---------------------------------------------------------------------*
+*& Report  ZIH_KOSTENVERFOLGUNG
+*&---------------------------------------------------------------------*
+*& IH-Kostenverfolgung nach Kostenart
+*& Ablösung des Excel-Blatts "Kostenverfolgung"
+*& (IH_Budget_Meldeplanung_Aktuell.xlsm)
+*&
+*&
+*&  Z-Tabelle ZIH_VORMERK
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+*&
+*& Author     : ProjektNautilus
+*& date       : 21.09.2026
+*& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
+*&              Sonstiges/others  ( )                  Modulpool   ( )
+*&
+*----------------------------------------------------------------------*
+* Änderungshistorie                                                    *
+* Datum      Benutzer:                  Grund                          *
+* ---------- ----------------- --------------------------------------- *
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+REPORT y_pm_kostenverfolgung.
+
+TYPES: ty_amt TYPE p LENGTH 15 DECIMALS 2,
+       ty_pct TYPE p LENGTH 8 DECIMALS 1.
+
+TYPES: BEGIN OF ty_out,
+         kstar      TYPE kstar,
+         ktext      TYPE ktext,
+         ist_vj     TYPE ty_amt,   " IST Vorjahr 01-12
+         ist_lfd    TYPE ty_amt,   " IST lfd. Jahr 01-Berichtsperiode
+         obligo     TYPE ty_amt,
+         ausst_abr  TYPE ty_amt,   " ausst. PM-Abrechnung
+         vormerk    TYPE ty_amt,   " Aufwand aus Vormerkung
+         verfuegt   TYPE ty_amt,   " IST + Obligo + ausst. Abr. + Vormerkung
+         plan_ant   TYPE ty_amt,   " gewählter Plan anteilig bis Periode
+         quote      TYPE ty_pct,   " Verfügt / Plan anteilig
+         plan       TYPE ty_amt,
+         p1         TYPE ty_amt,
+         p2         TYPE ty_amt,
+         p3         TYPE ty_amt,
+         hr         TYPE ty_amt,
+         plan_sel   TYPE ty_amt,   " gewählte Plan-/Prognoseversion
+         verfuegbar TYPE ty_amt,
+         verf_pct   TYPE ty_pct,
+         row_color  TYPE lvc_t_scol,   " Zeilenfarbe fuer ALV
+       END OF ty_out,
+       ty_t_out TYPE STANDARD TABLE OF ty_out WITH DEFAULT KEY.
+
+TYPES ty_t_kostl TYPE RANGE OF kostl.
+
+TYPES: BEGIN OF ty_par,
+         kokrs   TYPE kokrs,
+         gjahr   TYPE gjahr,
+         perbi   TYPE i,
+         r_kostl TYPE RANGE OF kostl,
+         r_kstar TYPE RANGE OF kstar,
+         r_aufnr TYPE RANGE OF aufnr,
+         v_pl    TYPE versn,
+         v_p1    TYPE versn,
+         v_p2    TYPE versn,
+         v_p3    TYPE versn,
+         v_hr    TYPE versn,
+         plansel TYPE char2,
+       END OF ty_par.
+
+*----------------------------------------------------------------------*
+* Selektionsbild (Textelement TEXT-B01 und Selektionstexte pflegen;
+* TEXT-B02 wird nicht mehr benötigt, da Block b2 entfernt wurde)
+*----------------------------------------------------------------------*
+DATA: gv_kostl TYPE kostl,
+      gv_kstar TYPE kstar,
+      gv_aufnr TYPE aufnr.
+
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-b01.
+PARAMETERS:     p_kokrs TYPE kokrs OBLIGATORY MEMORY ID cac DEFAULT '12',
+                p_gjahr TYPE gjahr OBLIGATORY DEFAULT sy-datum+0(4),
+                p_perbi TYPE poper OBLIGATORY DEFAULT sy-datum+4(2),
+                p_ksgrp TYPE setleaf-setname DEFAULT 'W'.   " Kostenstellengruppe
+SELECT-OPTIONS: s_kostl FOR gv_kostl,   " zusätzliche Einzelkostenstellen
+                s_kstar FOR gv_kstar,
+                s_aufnr FOR gv_aufnr.   " PM-Aufträge für ausst. Abrechnung
+SELECTION-SCREEN END OF BLOCK b1.
+
+* Planversionen und Plan/Prognose-Auswahl: bewusst nicht auf dem
+* Selektionsbild sichtbar. Die Werte sind über DEFAULT fest
+* vorgegeben und werden bei der Ausführung wie gewohnt berücksichtigt.
+PARAMETERS: p_v_pl TYPE versn DEFAULT '000' NO-DISPLAY,
+            p_v_p1 TYPE versn DEFAULT 'yp1' NO-DISPLAY,
+            p_v_p2 TYPE versn DEFAULT 'yp2' NO-DISPLAY,
+            p_v_p3 TYPE versn DEFAULT 'yp3' NO-DISPLAY,
+            p_v_hr TYPE versn NO-DISPLAY.
+PARAMETERS: r_pl RADIOBUTTON GROUP sel DEFAULT 'X' MODIF ID rb1,
+            r_p1 RADIOBUTTON GROUP sel MODIF ID rb1,
+            r_p2 RADIOBUTTON GROUP sel MODIF ID rb1,
+            r_p3 RADIOBUTTON GROUP sel MODIF ID rb1,
+            r_hr RADIOBUTTON GROUP sel MODIF ID rb1.
+
+*----------------------------------------------------------------------*
+* Datenbeschaffung (bei S/4-Umstieg: nur diese Klasse anpassen)
+*----------------------------------------------------------------------*
+CLASS lcl_data DEFINITION FINAL.
+  PUBLIC SECTION.
+    METHODS run
+      IMPORTING is_par        TYPE ty_par
+      RETURNING VALUE(rt_out) TYPE ty_t_out.
+
+    " Kostenstellengruppe (Klasse 0101) inkl. Untergruppen -> Ranges
+    CLASS-METHODS expand_ksgruppe
+      IMPORTING iv_kokrs        TYPE kokrs
+                iv_ksgrp        TYPE setleaf-setname
+      RETURNING VALUE(rt_kostl) TYPE ty_t_kostl.
+
+  PRIVATE SECTION.
+    CONSTANTS:
+      c_wrttp_plan     TYPE wrttp VALUE '01',
+      c_wrttp_ist      TYPE wrttp VALUE '04',
+      " TODO: gegen Festwerte der Domäne WRTTP / Y0-ABW1 prüfen
+      c_wrttp_obl_banf TYPE wrttp VALUE '21',
+      c_wrttp_obl_best TYPE wrttp VALUE '22',
+      c_versn_ist      TYPE versn VALUE '000'.
+
+    DATA mt_out TYPE STANDARD TABLE OF ty_out WITH DEFAULT KEY.
+
+    CLASS-METHODS periodsum
+      IMPORTING is_cosp       TYPE any        " COSP- oder COSS-Zeile
+                iv_von        TYPE i
+                iv_bis        TYPE i
+      RETURNING VALUE(rv_sum) TYPE ty_amt.
+
+    METHODS:
+      get_row
+        IMPORTING iv_kstar      TYPE kstar
+        RETURNING VALUE(rr_row) TYPE REF TO ty_out,
+      book
+        IMPORTING is_par   TYPE ty_par
+                  iv_wrttp TYPE any     " Wertetyp; Domäne weicht je System ab
+                  iv_versn TYPE versn
+                  iv_gjahr TYPE gjahr
+                  iv_kstar TYPE kstar
+                  is_rec   TYPE any,
+      read_kostenstellen IMPORTING is_par TYPE ty_par,
+      read_abrechnung    IMPORTING is_par TYPE ty_par,
+      read_vormerkung    IMPORTING is_par TYPE ty_par,
+      add_texts          IMPORTING is_par TYPE ty_par,
+      calc_row
+        IMPORTING iv_perbi   TYPE i
+                  iv_plansel TYPE char2
+        CHANGING  cs_row     TYPE ty_out.
+ENDCLASS.
+
+CLASS lcl_data IMPLEMENTATION.
+
+  METHOD run.
+    DATA: ls_sum   TYPE ty_out,
+          ls_color TYPE lvc_s_scol.
+    FIELD-SYMBOLS <ls_row> TYPE ty_out.
+
+    CLEAR mt_out.
+    read_kostenstellen( is_par ).
+    read_vormerkung( is_par ).
+    read_abrechnung( is_par ).
+    add_texts( is_par ).
+    SORT mt_out BY kstar.
+
+    LOOP AT mt_out ASSIGNING <ls_row>.
+      calc_row( EXPORTING iv_perbi   = is_par-perbi
+                          iv_plansel = is_par-plansel
+                CHANGING  cs_row     = <ls_row> ).
+      ls_sum-ist_vj    = ls_sum-ist_vj    + <ls_row>-ist_vj.
+      ls_sum-ist_lfd   = ls_sum-ist_lfd   + <ls_row>-ist_lfd.
+      ls_sum-obligo    = ls_sum-obligo    + <ls_row>-obligo.
+      ls_sum-ausst_abr = ls_sum-ausst_abr + <ls_row>-ausst_abr.
+      ls_sum-vormerk   = ls_sum-vormerk   + <ls_row>-vormerk.
+      ls_sum-plan      = ls_sum-plan      + <ls_row>-plan.
+      ls_sum-p1        = ls_sum-p1        + <ls_row>-p1.
+      ls_sum-p2        = ls_sum-p2        + <ls_row>-p2.
+      ls_sum-p3        = ls_sum-p3        + <ls_row>-p3.
+      ls_sum-hr        = ls_sum-hr        + <ls_row>-hr.
+    ENDLOOP.
+
+    rt_out = mt_out.
+    ls_sum-ktext = 'Gesamt Instandhaltung'.
+    calc_row( EXPORTING iv_perbi   = is_par-perbi
+                        iv_plansel = is_par-plansel
+              CHANGING  cs_row     = ls_sum ).
+
+ " Nur Feld VERFUEGBAR der Summenzeile gelb hervorheben
+CLEAR ls_color.
+ls_color-fname     = 'VERFUEGBAR'.
+ls_color-color-col = 3.
+ls_color-color-int = 1.
+ls_color-color-inv = 0.
+APPEND ls_color TO ls_sum-row_color.
+
+    APPEND ls_sum TO rt_out.
+  ENDMETHOD.
+
+  METHOD periodsum.
+    DATA lv_fname TYPE fieldname.
+    FIELD-SYMBOLS <lv_val> TYPE any.
+
+    DO iv_bis - iv_von + 1 TIMES.
+      lv_fname = |WKG{ iv_von + sy-index - 1 WIDTH = 3 ALIGN = RIGHT PAD = '0' }|.
+      ASSIGN COMPONENT lv_fname OF STRUCTURE is_cosp TO <lv_val>.
+      IF sy-subrc = 0.
+        rv_sum = rv_sum + <lv_val>.
+      ENDIF.
+    ENDDO.
+  ENDMETHOD.
+
+  METHOD get_row.
+    FIELD-SYMBOLS <ls_row> TYPE ty_out.
+
+    READ TABLE mt_out ASSIGNING <ls_row> WITH KEY kstar = iv_kstar.
+    IF sy-subrc <> 0.
+      APPEND VALUE #( kstar = iv_kstar ) TO mt_out ASSIGNING <ls_row>.
+    ENDIF.
+    GET REFERENCE OF <ls_row> INTO rr_row.
+  ENDMETHOD.
+
+  METHOD read_kostenstellen.
+    DATA: lt_objnr TYPE STANDARD TABLE OF j_objnr,
+          lt_cosp  TYPE STANDARD TABLE OF cosp,
+          lt_coss  TYPE STANDARD TABLE OF coss,
+          lr_gjahr TYPE RANGE OF gjahr,
+          lr_wrttp TYPE RANGE OF wrttp,
+          lv_vj    TYPE gjahr,
+          lv_beg   TYPE dats.
+    FIELD-SYMBOLS: <ls_cosp> TYPE cosp,
+                   <ls_coss> TYPE coss.
+
+    lv_vj  = is_par-gjahr - 1.
+    lv_beg = |{ is_par-gjahr }0101|.
+
+    " Kostenstellen -> Objektnummern
+    SELECT objnr FROM csks INTO TABLE lt_objnr
+      WHERE kokrs = is_par-kokrs
+        AND kostl IN is_par-r_kostl
+        AND datbi >= lv_beg.
+    SORT lt_objnr.
+    DELETE ADJACENT DUPLICATES FROM lt_objnr.
+    IF lt_objnr IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    lr_gjahr = VALUE #( sign = 'I' option = 'EQ'
+                        ( low = is_par-gjahr ) ( low = lv_vj ) ).
+    lr_wrttp = VALUE #( sign = 'I' option = 'EQ'
+                        ( low = c_wrttp_plan )
+                        ( low = c_wrttp_ist )
+                        ( low = c_wrttp_obl_banf )
+                        ( low = c_wrttp_obl_best ) ).
+
+    " Externe Buchungen (FI/MM): COSP
+    SELECT * FROM cosp INTO TABLE lt_cosp
+      FOR ALL ENTRIES IN lt_objnr
+      WHERE lednr = '00'
+        AND objnr = lt_objnr-table_line
+        AND gjahr IN lr_gjahr
+        AND wrttp IN lr_wrttp
+        AND kstar IN is_par-r_kstar.
+
+    LOOP AT lt_cosp ASSIGNING <ls_cosp>.
+      book( is_par   = is_par
+            iv_wrttp = <ls_cosp>-wrttp
+            iv_versn = <ls_cosp>-versn
+            iv_gjahr = <ls_cosp>-gjahr
+            iv_kstar = <ls_cosp>-kstar
+            is_rec   = <ls_cosp> ).
+    ENDLOOP.
+
+    " Interne Buchungen (u. a. Abrechnung der PM-Aufträge): COSS
+    SELECT * FROM coss INTO TABLE lt_coss
+      FOR ALL ENTRIES IN lt_objnr
+      WHERE lednr = '00'
+        AND objnr = lt_objnr-table_line
+        AND gjahr IN lr_gjahr
+        AND wrttp IN lr_wrttp
+        AND kstar IN is_par-r_kstar.
+
+    LOOP AT lt_coss ASSIGNING <ls_coss>.
+      book( is_par   = is_par
+            iv_wrttp = <ls_coss>-wrttp
+            iv_versn = <ls_coss>-versn
+            iv_gjahr = <ls_coss>-gjahr
+            iv_kstar = <ls_coss>-kstar
+            is_rec   = <ls_coss> ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD book.
+    " Ordnet eine Summensatz-Zeile (COSP/COSS) den Spalten zu
+    DATA: lv_vj  TYPE gjahr,
+          lv_sum TYPE ty_amt,
+          lr_row TYPE REF TO ty_out.
+
+    lv_vj  = is_par-gjahr - 1.
+    lr_row = get_row( iv_kstar ).
+
+    CASE iv_wrttp.
+
+      WHEN c_wrttp_ist.
+        IF iv_versn <> c_versn_ist.
+          RETURN.
+        ENDIF.
+        IF iv_gjahr = lv_vj.
+          lr_row->ist_vj = lr_row->ist_vj
+            + periodsum( is_cosp = is_rec iv_von = 1 iv_bis = 12 ).
+        ELSEIF iv_gjahr = is_par-gjahr.
+          lr_row->ist_lfd = lr_row->ist_lfd
+            + periodsum( is_cosp = is_rec iv_von = 1 iv_bis = is_par-perbi ).
+        ENDIF.
+
+      WHEN c_wrttp_plan.
+        IF iv_gjahr <> is_par-gjahr.
+          RETURN.
+        ENDIF.
+        lv_sum = periodsum( is_cosp = is_rec iv_von = 1 iv_bis = 12 ).
+        IF iv_versn = is_par-v_pl.
+          lr_row->plan = lr_row->plan + lv_sum.
+        ENDIF.
+        IF iv_versn = is_par-v_p1.
+          lr_row->p1 = lr_row->p1 + lv_sum.
+        ENDIF.
+        IF iv_versn = is_par-v_p2.
+          lr_row->p2 = lr_row->p2 + lv_sum.
+        ENDIF.
+        IF iv_versn = is_par-v_p3.
+          lr_row->p3 = lr_row->p3 + lv_sum.
+        ENDIF.
+        IF iv_versn = is_par-v_hr.
+          lr_row->hr = lr_row->hr + lv_sum.
+        ENDIF.
+
+      WHEN OTHERS.   " Obligo Banf / Bestellung
+        IF iv_gjahr = is_par-gjahr AND iv_versn = c_versn_ist.
+          lr_row->obligo = lr_row->obligo
+            + periodsum( is_cosp = is_rec iv_von = 1 iv_bis = 12 ).
+        ENDIF.
+
+    ENDCASE.
+  ENDMETHOD.
+
+  METHOD expand_ksgruppe.
+    " Löst eine Kostenstellengruppe (Set-Klasse 0101) samt Untergruppen auf
+    CONSTANTS lc_class TYPE setleaf-setclass VALUE '0101'.
+    DATA: lt_todo TYPE STANDARD TABLE OF setleaf-setname,
+          lt_done TYPE STANDARD TABLE OF setleaf-setname,
+          lt_leaf TYPE STANDARD TABLE OF setleaf,
+          lt_node TYPE STANDARD TABLE OF setnode,
+          lv_set  TYPE setleaf-setname,
+          ls_rng  LIKE LINE OF rt_kostl.
+    FIELD-SYMBOLS: <ls_leaf> TYPE setleaf,
+                   <ls_node> TYPE setnode.
+
+    APPEND iv_ksgrp TO lt_todo.
+
+    WHILE lt_todo IS NOT INITIAL.
+      READ TABLE lt_todo INTO lv_set INDEX 1.
+      DELETE lt_todo INDEX 1.
+
+      READ TABLE lt_done TRANSPORTING NO FIELDS WITH KEY table_line = lv_set.
+      IF sy-subrc = 0.
+        CONTINUE.
+      ENDIF.
+      APPEND lv_set TO lt_done.
+
+      " Kostenstellen (Blätter) der Gruppe
+      SELECT * FROM setleaf INTO TABLE lt_leaf
+        WHERE setclass = lc_class
+          AND subclass = iv_kokrs
+          AND setname  = lv_set.
+      LOOP AT lt_leaf ASSIGNING <ls_leaf>.
+        CLEAR ls_rng.
+        ls_rng-sign = 'I'.
+        ls_rng-low  = <ls_leaf>-valfrom.
+        IF <ls_leaf>-valto IS INITIAL OR <ls_leaf>-valto = <ls_leaf>-valfrom.
+          ls_rng-option = 'EQ'.
+        ELSE.
+          ls_rng-option = 'BT'.
+          ls_rng-high   = <ls_leaf>-valto.
+        ENDIF.
+        APPEND ls_rng TO rt_kostl.
+      ENDLOOP.
+
+      " Untergruppen
+      SELECT * FROM setnode INTO TABLE lt_node
+        WHERE setclass = lc_class
+          AND subclass = iv_kokrs
+          AND setname  = lv_set.
+      LOOP AT lt_node ASSIGNING <ls_node>.
+        APPEND <ls_node>-subsetname TO lt_todo.
+      ENDLOOP.
+    ENDWHILE.
+  ENDMETHOD.
+
+  METHOD read_abrechnung.
+    " ausst. PM-Abrechnung = Netto-Ist der PM-Aufträge je Kostenart
+    " (Belastung aus COSP + Entlastung/Abrechnung aus COSS, Perioden 1-12),
+    " entspricht Spalte "Differenz" in YOAAUF05.
+    " Aufträge über Nummernkreis (S_AUFNR) selektiert.
+    DATA: lt_objnr TYPE STANDARD TABLE OF j_objnr,
+          lt_cosp  TYPE STANDARD TABLE OF cosp,
+          lt_coss  TYPE STANDARD TABLE OF coss,
+          lr_row   TYPE REF TO ty_out.
+    FIELD-SYMBOLS: <ls_cosp> TYPE cosp,
+                   <ls_coss> TYPE coss.
+
+    SELECT objnr FROM aufk INTO TABLE lt_objnr
+      WHERE aufnr IN is_par-r_aufnr
+        AND kokrs = is_par-kokrs.
+    IF lt_objnr IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    SELECT * FROM cosp INTO TABLE lt_cosp
+      FOR ALL ENTRIES IN lt_objnr
+      WHERE lednr = '00'
+        AND objnr = lt_objnr-table_line
+        AND gjahr = is_par-gjahr
+        AND wrttp = c_wrttp_ist
+        AND versn = c_versn_ist
+        AND kstar IN is_par-r_kstar.
+
+    LOOP AT lt_cosp ASSIGNING <ls_cosp>.
+      lr_row = get_row( <ls_cosp>-kstar ).
+      lr_row->ausst_abr = lr_row->ausst_abr
+        + periodsum( is_cosp = <ls_cosp> iv_von = 1 iv_bis = 12 ).
+    ENDLOOP.
+
+    SELECT * FROM coss INTO TABLE lt_coss
+      FOR ALL ENTRIES IN lt_objnr
+      WHERE lednr = '00'
+        AND objnr = lt_objnr-table_line
+        AND gjahr = is_par-gjahr
+        AND wrttp = c_wrttp_ist
+        AND versn = c_versn_ist
+        AND kstar IN is_par-r_kstar.
+
+    LOOP AT lt_coss ASSIGNING <ls_coss>.
+      lr_row = get_row( <ls_coss>-kstar ).
+      lr_row->ausst_abr = lr_row->ausst_abr
+        + periodsum( is_cosp = <ls_coss> iv_von = 1 iv_bis = 12 ).
+    ENDLOOP.
+  ENDMETHOD.
+ METHOD read_vormerkung.
+    " Vormerkung ohne Auftrag: voller Wert fließt als Belastung ein.
+    " Vormerkung MIT Auftrag: es fließt nur noch der offene Restbetrag
+    " ein, also Wert abzüglich der tatsächlichen Belastung des Auftrags
+    " (Ist, primäre Kostenarten < 900000). Die tatsächliche Belastung
+    " selbst taucht separat über READ_ABRECHNUNG (ausst. PM Abr.) auf,
+    " sofern die Auftragsnummer im Selektionsbereich S_AUFNR liegt - in
+    " Summe ergibt das wieder den ursprünglich vorgemerkten Wert.
+    " Beispiel: Vormerkung 50.000, Auftragsbelastung 30.576
+    "        -> Rest-Vormerkung 19.424.
+    DATA: lt_vm    TYPE STANDARD TABLE OF zih_vormerk,
+          lt_objnr TYPE STANDARD TABLE OF j_objnr,
+          lt_cosp  TYPE STANDARD TABLE OF cosp,
+          lv_objnr TYPE j_objnr,
+          lv_auf   TYPE ty_amt,
+          lv_rest  TYPE ty_amt,
+          lr_row   TYPE REF TO ty_out.
+    FIELD-SYMBOLS: <ls_vm>   TYPE zih_vormerk,
+                   <ls_cosp> TYPE cosp.
+
+    SELECT * FROM zih_vormerk INTO TABLE lt_vm
+      WHERE gjahr = is_par-gjahr.
+    IF lt_vm IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    " Ist der Vormerk-Aufträge (primäre Kostenarten < 900000)
+    LOOP AT lt_vm ASSIGNING <ls_vm> WHERE aufnr IS NOT INITIAL.
+      APPEND |OR{ <ls_vm>-aufnr }| TO lt_objnr.
+    ENDLOOP.
+    SORT lt_objnr.
+    DELETE ADJACENT DUPLICATES FROM lt_objnr.
+
+    IF lt_objnr IS NOT INITIAL.
+      SELECT * FROM cosp INTO TABLE lt_cosp
+        FOR ALL ENTRIES IN lt_objnr
+        WHERE lednr = '00'
+          AND objnr = lt_objnr-table_line
+          AND gjahr = is_par-gjahr
+          AND wrttp = c_wrttp_ist
+          AND versn = c_versn_ist
+          AND kstar < '0000900000'.
+    ENDIF.
+
+    LOOP AT lt_vm ASSIGNING <ls_vm>.
+      CLEAR lv_auf.
+      IF <ls_vm>-aufnr IS NOT INITIAL.
+        lv_objnr = |OR{ <ls_vm>-aufnr }|.
+        LOOP AT lt_cosp ASSIGNING <ls_cosp> WHERE objnr = lv_objnr.
+          lv_auf = lv_auf
+            + periodsum( is_cosp = <ls_cosp> iv_von = 1 iv_bis = is_par-perbi ).
+        ENDLOOP.
+      ENDIF.
+
+      " Rest-Vormerkung = MAX( 0; Wert - Ist Auftrag )
+      lv_rest = <ls_vm>-wert - lv_auf.
+      IF lv_rest < 0.
+        lv_rest = 0.
+      ENDIF.
+
+      lr_row = get_row( <ls_vm>-kstar ).
+      lr_row->vormerk = lr_row->vormerk + lv_rest.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD add_texts.
+    DATA: lv_ktopl TYPE ktopl,
+          lt_csku  TYPE STANDARD TABLE OF csku.
+    FIELD-SYMBOLS: <ls_row>  TYPE ty_out,
+                   <ls_csku> TYPE csku.
+
+    SELECT SINGLE ktopl FROM tka01 INTO lv_ktopl
+      WHERE kokrs = is_par-kokrs.
+    CHECK sy-subrc = 0.
+
+    SELECT * FROM csku INTO TABLE lt_csku
+      WHERE spras = sy-langu
+        AND ktopl = lv_ktopl.
+    SORT lt_csku BY kstar.
+
+    LOOP AT mt_out ASSIGNING <ls_row>.
+      READ TABLE lt_csku ASSIGNING <ls_csku>
+        WITH KEY kstar = <ls_row>-kstar BINARY SEARCH.
+      IF sy-subrc = 0.
+        <ls_row>-ktext = <ls_csku>-ktext.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD calc_row.
+    cs_row-verfuegt = cs_row-ist_lfd + cs_row-obligo
+                    + cs_row-ausst_abr + cs_row-vormerk.
+
+    CASE iv_plansel.
+      WHEN 'PL'. cs_row-plan_sel = cs_row-plan.
+      WHEN 'P1'. cs_row-plan_sel = cs_row-p1.
+      WHEN 'P2'. cs_row-plan_sel = cs_row-p2.
+      WHEN 'P3'. cs_row-plan_sel = cs_row-p3.
+      WHEN 'HR'. cs_row-plan_sel = cs_row-hr.
+    ENDCASE.
+
+    cs_row-plan_ant = cs_row-plan_sel * iv_perbi / 12.
+    IF cs_row-plan_ant <> 0.
+      cs_row-quote = cs_row-verfuegt / cs_row-plan_ant * 100.
+    ENDIF.
+
+    cs_row-verfuegbar = cs_row-plan_sel - cs_row-verfuegt.
+    IF cs_row-plan_sel <> 0.
+      cs_row-verf_pct = cs_row-verfuegbar / cs_row-plan_sel * 100.
+    ENDIF.
+  ENDMETHOD.
+
+ENDCLASS.
+
+*----------------------------------------------------------------------*
+* Ausgabe
+*----------------------------------------------------------------------*
+CLASS lcl_alv DEFINITION FINAL.
+  PUBLIC SECTION.
+    CLASS-METHODS show
+      IMPORTING iv_title TYPE lvc_title
+      CHANGING  ct_out   TYPE ty_t_out.
+  PRIVATE SECTION.
+    CLASS-METHODS txt
+      IMPORTING io_cols   TYPE REF TO cl_salv_columns_table
+                iv_name   TYPE lvc_fname
+                iv_short  TYPE scrtext_s
+                iv_medium TYPE scrtext_m
+                iv_long   TYPE scrtext_l.
+ENDCLASS.
+
+CLASS lcl_alv IMPLEMENTATION.
+
+  METHOD show.
+    DATA: lo_alv    TYPE REF TO cl_salv_table,
+          lo_cols   TYPE REF TO cl_salv_columns_table,
+          lo_layout TYPE REF TO cl_salv_layout,
+          ls_key    TYPE salv_s_layout_key.
+
+    TRY.
+        cl_salv_table=>factory( IMPORTING r_salv_table = lo_alv
+                                CHANGING  t_table      = ct_out ).
+
+        lo_alv->get_functions( )->set_all( abap_true ).
+        lo_alv->get_display_settings( )->set_list_header( iv_title ).
+        lo_alv->get_display_settings( )->set_striped_pattern( abap_true ).
+
+        lo_layout = lo_alv->get_layout( ).
+        ls_key-report = sy-repid.
+        lo_layout->set_key( ls_key ).
+        lo_layout->set_save_restriction( if_salv_c_layout=>restrict_none ).
+
+        lo_cols = lo_alv->get_columns( ).
+        lo_cols->set_optimize( abap_true ).
+        lo_cols->set_color_column( 'ROW_COLOR' ).
+
+        txt( io_cols = lo_cols iv_name = 'KSTAR'      iv_short = 'Kostenart' iv_medium = 'Kostenart'            iv_long = 'Kostenart' ).
+        txt( io_cols = lo_cols iv_name = 'KTEXT'      iv_short = 'Bezeichn.' iv_medium = 'Bezeichnung'          iv_long = 'Bezeichnung' ).
+        txt( io_cols = lo_cols iv_name = 'IST_VJ'     iv_short = 'IST VJ'    iv_medium = 'IST Vorjahr'          iv_long = 'IST Vorjahr 01-12' ).
+        txt( io_cols = lo_cols iv_name = 'IST_LFD'    iv_short = 'IST lfd.'  iv_medium = 'IST lfd. Jahr'        iv_long = 'IST lfd. Jahr' ).
+        txt( io_cols = lo_cols iv_name = 'OBLIGO'     iv_short = 'Obligo'    iv_medium = 'Obligo'               iv_long = 'Obligo' ).
+        txt( io_cols = lo_cols iv_name = 'AUSST_ABR'  iv_short = 'ausst.Abr' iv_medium = 'ausst. PM Abrechnung' iv_long = 'ausstehende PM-Abrechnung' ).
+        txt( io_cols = lo_cols iv_name = 'VORMERK'    iv_short = 'Vormerk.'  iv_medium = 'Vormerkung'           iv_long = 'Aufwand aus Vormerkung' ).
+        txt( io_cols = lo_cols iv_name = 'VERFUEGT'   iv_short = 'Verfügt'   iv_medium = 'IST Verfügt'          iv_long = 'IST Verfügt' ).
+        txt( io_cols = lo_cols iv_name = 'PLAN_ANT'   iv_short = 'Plan ant.' iv_medium = 'Plan/Progn. anteilig' iv_long = 'Plan/Prognose anteilig bis Periode' ).
+        txt( io_cols = lo_cols iv_name = 'QUOTE'      iv_short = '%'         iv_medium = '% Verfügt/Plan ant.'  iv_long = '% Verfügt zu Plan anteilig' ).
+        txt( io_cols = lo_cols iv_name = 'PLAN'       iv_short = 'Plan'      iv_medium = 'Plan'                 iv_long = 'Plan' ).
+        txt( io_cols = lo_cols iv_name = 'P1'         iv_short = 'P1'        iv_medium = 'P1'                   iv_long = 'P1' ).
+        txt( io_cols = lo_cols iv_name = 'P2'         iv_short = 'P2'        iv_medium = 'P2'                   iv_long = 'P2' ).
+        txt( io_cols = lo_cols iv_name = 'P3'         iv_short = 'P3'        iv_medium = 'P3'                   iv_long = 'P3' ).
+        txt( io_cols = lo_cols iv_name = 'HR'         iv_short = 'HR'        iv_medium = 'Hochrechnung'         iv_long = 'Hochrechnung' ).
+        txt( io_cols = lo_cols iv_name = 'PLAN_SEL'   iv_short = 'Plan gew.' iv_medium = 'Plan/Progn. gewählt' iv_long = 'Gewählte Plan-/Prognoseversion' ).
+        txt( io_cols = lo_cols iv_name = 'VERFUEGBAR' iv_short = 'Verfügbar' iv_medium = 'Verfügbar'            iv_long = 'Verfügbar ggü. Plan/Prognose' ).
+        txt( io_cols = lo_cols iv_name = 'VERF_PCT'   iv_short = '% verf.'   iv_medium = '% Verfügbar'          iv_long = '% Verfügbar' ).
+
+        lo_alv->display( ).
+
+      CATCH cx_root INTO DATA(lx_root).
+        MESSAGE lx_root->get_text( ) TYPE 'S' DISPLAY LIKE 'E'.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD txt.
+    DATA lo_col TYPE REF TO cl_salv_column.
+    TRY.
+        lo_col = io_cols->get_column( iv_name ).
+        lo_col->set_short_text( iv_short ).
+        lo_col->set_medium_text( iv_medium ).
+        lo_col->set_long_text( iv_long ).
+      CATCH cx_salv_not_found.
+        RETURN.
+    ENDTRY.
+  ENDMETHOD.
+
+ENDCLASS.
+
+*----------------------------------------------------------------------*
+* Ablauf
+*----------------------------------------------------------------------*
+INITIALIZATION.
+  p_gjahr = sy-datum(4).
+  p_perbi = sy-datum+4(2).
+  " Kostenarten wie im Excel-Blatt (14 IH-Kostenarten)
+  s_kstar[] = VALUE #( sign = 'I' option = 'EQ'
+    ( low = '0000067500' ) ( low = '0000067510' ) ( low = '0000067515' )
+    ( low = '0000067525' ) ( low = '0000067530' ) ( low = '0000067590' )
+    ( low = '0000068700' ) ( low = '0000068710' ) ( low = '0000068711' )
+    ( low = '0000068720' ) ( low = '0000068721' ) ( low = '0000068730' )
+    ( low = '0000068740' ) ( low = '0000068790' ) ).
+  " PM-Auftragsnummernkreise (wie Bericht YOAAUF05, TODO prüfen)
+  s_aufnr[] = VALUE #( sign = 'I' option = 'BT'
+    ( low = '000000400000' high = '000000599999' )
+    ( low = '000000900000' high = '000000999999' ) ).
+
+AT SELECTION-SCREEN OUTPUT.
+  " Radiobuttons Plan/Prognose ausblenden (NO-DISPLAY ist bei
+  " RADIOBUTTON GROUP nicht erlaubt, daher über MODIF ID/LOOP AT SCREEN)
+  LOOP AT SCREEN.
+    IF screen-group1 = 'RB1'.
+      screen-active = 0.
+      MODIFY SCREEN.
+    ENDIF.
+  ENDLOOP.
+
+AT SELECTION-SCREEN.
+  IF p_perbi < 1 OR p_perbi > 12.
+    MESSAGE 'Periode muss zwischen 1 und 12 liegen' TYPE 'E'.
+  ENDIF.
+  " TODO: Berechtigungsprüfung (Kostenrechnungskreis / Kostenstelle / Kostenart)
+
+START-OF-SELECTION.
+  DATA: go_data  TYPE REF TO lcl_data,
+        gs_par   TYPE ty_par,
+        gt_out   TYPE ty_t_out,
+        gt_ksgrp TYPE ty_t_kostl,
+        gv_msg   TYPE string,
+        gv_title TYPE lvc_title.
+
+  gs_par-kokrs   = p_kokrs.
+  gs_par-gjahr   = p_gjahr.
+  gs_par-perbi   = p_perbi.
+  gs_par-r_kostl = s_kostl[].
+  IF p_ksgrp IS NOT INITIAL.
+    gt_ksgrp = lcl_data=>expand_ksgruppe( iv_kokrs = p_kokrs
+                                          iv_ksgrp = p_ksgrp ).
+    IF gt_ksgrp IS INITIAL.
+      gv_msg = |Kostenstellengruppe { p_ksgrp } nicht gefunden oder leer|.
+      MESSAGE gv_msg TYPE 'S' DISPLAY LIKE 'E'.
+      RETURN.
+    ENDIF.
+    APPEND LINES OF gt_ksgrp TO gs_par-r_kostl.
+  ENDIF.
+  gs_par-r_kstar = s_kstar[].
+  gs_par-r_aufnr = s_aufnr[].
+  gs_par-v_pl    = p_v_pl.
+  gs_par-v_p1    = p_v_p1.
+  gs_par-v_p2    = p_v_p2.
+  gs_par-v_p3    = p_v_p3.
+  gs_par-v_hr    = p_v_hr.
+
+  CASE 'X'.
+    WHEN r_pl. gs_par-plansel = 'PL'.
+    WHEN r_p1. gs_par-plansel = 'P1'.
+    WHEN r_p2. gs_par-plansel = 'P2'.
+    WHEN r_p3. gs_par-plansel = 'P3'.
+    WHEN r_hr. gs_par-plansel = 'HR'.
+  ENDCASE.
+
+  CREATE OBJECT go_data.
+  gt_out = go_data->run( gs_par ).
+
+  IF gt_out IS INITIAL.
+    MESSAGE 'Keine Daten gefunden' TYPE 'S' DISPLAY LIKE 'W'.
+    RETURN.
+  ENDIF.
+
+  gv_title = |IH-Kostenverfolgung { p_gjahr }, Periode 1-{ gs_par-perbi }, KS-Gruppe { p_ksgrp }|.
+  lcl_alv=>show( EXPORTING iv_title = gv_title
+                 CHANGING  ct_out   = gt_out ).
