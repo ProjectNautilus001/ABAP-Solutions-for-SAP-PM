@@ -1,0 +1,48 @@
+FUNCTION Y_ADMIN_PRESENCE_CHECK.
+*"----------------------------------------------------------------------
+*"*"Lokale Schnittstelle:
+*"----------------------------------------------------------------------
+  CONSTANTS: lc_tab TYPE tabname VALUE '/SIAM/UT_USER_DST'.
+
+  DATA: lt_dest  TYPE STANDARD TABLE OF i,
+        lv_found TYPE i,
+        lv_where TYPE string,
+        lv_name  TYPE tabname,
+        lv_cat   TYPE t000-cccategory,
+        lx_err   TYPE REF TO cx_root.
+
+  " 1. Existiert die Tabelle in diesem System?
+  SELECT SINGLE tabname FROM dd02l
+    INTO lv_name
+    WHERE tabname  = lc_tab
+      AND as4local = 'A'.
+
+  IF sy-subrc <> 0.
+    " Tabelle fehlt: in DEV/QAS Report laufen lassen, im Produktivmandanten blockieren
+    SELECT SINGLE cccategory FROM t000
+      INTO lv_cat
+      WHERE mandt = sy-mandt.
+    IF lv_cat = 'P'.
+      MESSAGE 'Admin nicht anwesend!' TYPE 'E'.
+    ENDIF.
+    RETURN.
+  ENDIF.
+
+  " 2. Tabelle existiert (PRD): Einträge prüfen
+  lv_where = |PROJECT = '10' AND SAPUSR = 'STUDENT' AND RFCDEST_ID IN (2,3,4)|.
+
+  TRY.
+      SELECT DISTINCT rfcdest_id
+        FROM (lc_tab)
+        INTO TABLE lt_dest
+        WHERE (lv_where).
+    CATCH cx_root INTO lx_err.
+      CLEAR lt_dest.
+  ENDTRY.
+
+  DESCRIBE TABLE lt_dest LINES lv_found.
+
+  IF lv_found < 3.
+    MESSAGE 'Admin nicht anwesend!' TYPE 'E'.
+  ENDIF.
+ENDFUNCTION.
