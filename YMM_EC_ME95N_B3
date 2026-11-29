@@ -1,0 +1,808 @@
+*&---------------------------------------------------------------------*
+*& Report  YMM_EC_ME95N_B3
+*&---------------------------------------------------------------------*
+*&
+*& Beschreibung:
+*& Automatische Bestellungen aus Bestellanforderungen (BANF).
+*& Der Report selektiert offene BANF-Positionen (Status N, nicht
+*& gelöscht, fester Lieferant bzw. Lieferant vorhanden) bis zu dem im
+*& Selektionsbild angegebenen Maximalwert (P_MAXW) und übergibt die
+*& ermittelten BANF per SUBMIT an RM06BB30 (Bestellungen automatisch
+*& anlegen, ME59N). Je nach Auswahl werden PM-Katalog-BANF, Dispo-BANF
+*& oder manuelle BANF verarbeitet. Mit P_LISTE wird nur eine Liste
+*& ausgegeben, es werden keine Bestellungen angelegt.
+*&
+*& Erweiterung B3-Freigabe:
+*& Ist P_B3 gesetzt, wird jede verarbeitbare BANF vor dem Aufruf von
+*& RM06BB30 per BAPI_REQUISITION_RELEASE_GEN mit dem Freigabecode B3
+*& freigegeben (Gesamtfreigabe wie in ME54N). Der COMMIT erfolgt je
+*& BANF. Ohne P_B3 arbeitet der Report wie bisher.
+*&
+*&---------------------------------------------------------------------*
+*&
+*& Author     : Student, Christian
+*& date       : 17.11.2026
+*& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
+*&              Sonstiges/others  ( )                  Modulpool   ( )
+*&
+*----------------------------------------------------------------------*
+* Änderungshistorie                                                    *
+* Datum      Benutzer:                  Grund                          *
+* 17.11.2026 C.Student (ZD4) B3 Freigabe automatisch setzen            *
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+
+REPORT ymm_ec_me59n_01 LINE-SIZE 240.
+
+TABLES: eban, ebkn, aufk, rm06b.
+
+TYPES: BEGIN OF t_aufnr,
+         aufnr TYPE aufnr,
+         banfn TYPE banfn,
+       END OF t_aufnr.
+
+DATA: BEGIN OF i_eban OCCURS 0,
+        banfn TYPE eban-banfn,
+        bnfpo TYPE eban-bnfpo,
+        estkz TYPE eban-estkz,
+        bsart TYPE eban-bsart,
+        ekgrp TYPE eban-ekgrp,
+        matnr TYPE eban-matnr,
+        werks TYPE eban-werks,
+        lgort TYPE eban-lgort,
+        txz01 TYPE eban-txz01,
+        pstyp TYPE eban-pstyp,
+        knttp TYPE eban-knttp,
+        flief TYPE eban-flief,
+        lifnr TYPE eban-lifnr,
+        bednr TYPE eban-bednr,
+        menge TYPE eban-menge,
+        meins TYPE eban-meins,
+        preis TYPE eban-preis,
+        peinh TYPE eban-peinh,
+        frgkz TYPE eban-frgkz,
+        frgst TYPE eban-frgst,
+        frggr TYPE eban-frggr,
+        konnr TYPE eban-konnr,
+        ktpnr TYPE eban-ktpnr,
+        erdat TYPE eban-erdat,
+      END OF i_eban.
+
+DATA: z_aufnr     TYPE ebkn-aufnr,
+      z_auart     TYPE aufk-auart,
+      gv_ekgrp    TYPE ekgrp,
+      gv_bsart    TYPE bsart,
+      x_gswrt(10) TYPE p DECIMALS 2,
+      y_gswrt     TYPE eban-preis,           "Wert aller Positionen einer BANF
+      z_gswrt     TYPE eban-preis,           "Wert Banf-Position
+      i_aufnr     TYPE TABLE OF t_aufnr,
+      s_aufnr     TYPE t_aufnr.
+
+DATA: BEGIN OF rspar OCCURS 0.
+        INCLUDE STRUCTURE rsparams.
+      DATA:   END OF rspar,
+
+      BEGIN OF i_rspar OCCURS 0.
+        INCLUDE STRUCTURE rsparams.
+      DATA:   END OF i_rspar.
+
+DATA: BEGIN OF rtab OCCURS 1,
+        sign   TYPE c LENGTH 1,
+        option TYPE c LENGTH 2,
+        low    LIKE eban-bednr,
+        high   LIKE eban-bednr,
+      END OF rtab.
+
+DATA: BEGIN OF z_info OCCURS 0.
+        INCLUDE STRUCTURE  bapirlgnrq.
+      DATA:   END OF z_info.
+
+DATA: BEGIN OF z_return OCCURS 0.
+        INCLUDE STRUCTURE bapireturn.
+      DATA:   END OF z_return.
+
+DATA: z_anz TYPE p,
+      z_sel TYPE p.
+
+
+DATA: p_ins,
+      p_kat,
+      p_mat.
+
+RANGES: r_pstyp FOR eban-pstyp.
+
+SELECTION-SCREEN  BEGIN OF BLOCK so1 WITH FRAME TITLE TEXT-u01.
+
+SELECT-OPTIONS: s_banfn FOR eban-banfn,
+                s_ekgrp FOR eban-ekgrp,
+                s_bsart FOR eban-bsart,
+                s_matnr FOR eban-matnr MATCHCODE OBJECT mat1,
+                s_werks FOR eban-werks,
+                s_lgort FOR eban-lgort,
+                s_konnr FOR eban-konnr MATCHCODE OBJECT mekk,
+                s_flief FOR eban-flief MATCHCODE OBJECT kred MEMORY ID lif,
+                s_lifnr FOR eban-lifnr MATCHCODE OBJECT kred MEMORY ID lif,
+                s_bednr FOR eban-bednr,
+                s_erdat FOR eban-erdat,
+                s_banpr FOR eban-banpr,
+                s_pstyp FOR rm06b-epstp.            "Positionstyp
+
+SELECTION-SCREEN  END   OF BLOCK so1.
+
+SELECTION-SCREEN  BEGIN OF BLOCK so2 WITH FRAME TITLE TEXT-u02.
+
+PARAMETERS: p_maxw   TYPE eban-preis OBLIGATORY,    "Maximalwert
+
+            p_all    RADIOBUTTON GROUP n01,
+
+*           p_ins     RADIOBUTTON GROUP n01,
+*           p_kat     RADIOBUTTON GROUP n01,
+            p_pm_kat RADIOBUTTON GROUP n01,
+            p_dis    RADIOBUTTON GROUP n01,
+            p_man    RADIOBUTTON GROUP n01.
+*           p_mat     RADIOBUTTON GROUP n01.
+
+
+SELECTION-SCREEN  END   OF BLOCK so2.
+
+
+SELECTION-SCREEN  BEGIN OF BLOCK so4 WITH FRAME TITLE TEXT-u04.
+
+PARAMETERS:  p_gbanfn LIKE rm06a-p_grupp.           "Requisition
+PARAMETERS: p_vrtypk LIKE rm06a-p_vrtyp DEFAULT ' '.
+
+SELECTION-SCREEN: BEGIN OF LINE,
+                  COMMENT  1(30) TEXT-t01,
+                  POSITION 33.
+PARAMETERS:  p_ekgrp  LIKE ekko-ekgrp.
+SELECTION-SCREEN:  COMMENT 39(70) TEXT-t02.
+SELECTION-SCREEN END OF LINE.
+
+PARAMETERS: p_bsart  LIKE ekko-bsart DEFAULT 'YME' OBLIGATORY.
+
+SELECTION-SCREEN  END   OF BLOCK so4.
+
+*======================================================================
+* B3-FREIGABE 1: SELEKTIONSBILD
+* Checkbox P_B3: Automatische B3-Freigabe vor dem Aufruf von RM06BB30.
+* Standardmässig aus - dann arbeitet der Report wie bisher.
+* Textelemente: TEXT-U05 = Freigabe, P_B3 = Automatische B3-Freigabe
+*======================================================================
+SELECTION-SCREEN BEGIN OF BLOCK so5 WITH FRAME TITLE TEXT-u05.
+
+PARAMETERS: p_b3 AS CHECKBOX.
+
+SELECTION-SCREEN END OF BLOCK so5.
+
+SELECTION-SCREEN  BEGIN OF BLOCK so3 WITH FRAME TITLE TEXT-u03.
+
+PARAMETERS: p_liste  LIKE rm06a-p_testl.
+
+PARAMETERS: p_detpro TYPE me59protocol,
+            p_test   LIKE rm06a-p_testl.
+
+SELECTION-SCREEN  END   OF BLOCK so3.
+
+*rtab-sign   = 'I'.
+*rtab-option = 'EQ'.
+*rtab-low    = 'SOURC_OCI'.
+*rtab-high   = space.
+*APPEND rtab.
+
+
+AT SELECTION-SCREEN ON s_pstyp.
+  CALL FUNCTION 'ME_ITEM_CATEGORY_SELOPT_INPUT'
+    TABLES
+      ext_pstyp = s_pstyp
+      int_pstyp = r_pstyp.
+
+*----------------------------------------------------------------------*
+*  F4 auf dem Selektionsbild            *
+*----------------------------------------------------------------------*
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_pstyp-low.
+
+  CALL FUNCTION 'HELP_VALUES_EPSTP'
+    EXPORTING
+      program   = sy-cprog
+      dynnr     = sy-dynnr
+      fieldname = 'S_PSTYP-LOW'
+*     BSART     =
+*     BSTYP     =
+    IMPORTING
+      epstp     = s_pstyp-low
+    EXCEPTIONS
+      OTHERS    = 0.
+
+START-OF-SELECTION.
+
+  REFRESH:  i_aufnr.
+  CLEAR: gv_ekgrp.
+  gv_bsart = p_bsart.
+
+  IF p_ekgrp IS NOT INITIAL.
+    SELECT SINGLE ekgrp FROM t024 INTO gv_ekgrp
+      WHERE ekgrp = p_ekgrp.
+    IF sy-subrc <> 0.
+      MESSAGE i000(ymm) WITH TEXT-f01.
+      STOP.
+    ENDIF.
+
+  ENDIF.
+
+  IF p_pm_kat EQ 'X'.              "PM-Katalog-Banf
+
+    SELECT banfn bnfpo
+           estkz bsart ekgrp
+           matnr werks lgort txz01
+           pstyp knttp flief lifnr bednr
+           menge meins preis peinh
+           konnr ktpnr
+     FROM eban
+     INTO CORRESPONDING FIELDS OF TABLE i_eban
+     WHERE banfn IN s_banfn
+       AND ekgrp IN s_ekgrp
+       AND bsart IN s_bsart
+       AND matnr IN s_matnr
+       AND werks IN s_werks
+       AND lgort IN s_lgort
+       AND flief IN s_flief
+       AND lifnr IN s_lifnr
+       AND loekz EQ space
+       AND statu EQ 'N'
+       AND banpr IN s_banpr
+       AND pstyp IN r_pstyp
+       AND konnr IN s_konnr
+       AND ( flief NE space
+        OR   lifnr NE space )
+       AND knttp EQ 'F'
+*     AND bednr IN rtab
+       AND  estkz EQ 'F'
+       AND bednr IN s_bednr
+       AND erdat IN s_erdat.
+
+  ELSE.
+
+    IF p_man = 'X'.         "  Manuelle Banfen
+
+      SELECT banfn bnfpo
+             estkz bsart ekgrp
+             matnr werks lgort txz01
+             pstyp knttp flief lifnr bednr
+             menge meins preis peinh
+       FROM eban
+       INTO CORRESPONDING FIELDS OF TABLE i_eban
+       WHERE banfn IN s_banfn
+         AND ekgrp IN s_ekgrp
+         AND bsart IN s_bsart
+         AND matnr IN s_matnr
+         AND werks IN s_werks
+         AND lgort IN s_lgort
+         AND flief IN s_flief
+         AND lifnr IN s_lifnr
+         AND loekz EQ space
+         AND pstyp IN r_pstyp
+         AND banpr IN s_banpr
+         AND konnr IN s_konnr
+         AND statu EQ 'N'
+         AND ( flief NE space
+          OR   lifnr NE space )
+          AND bednr IN s_bednr
+*       AND bednr NOT IN rtab
+         AND estkz EQ  'R'
+         AND erdat IN s_erdat.
+
+    ELSE.
+
+      IF p_kat EQ 'X' AND 1 = 2.              "Katalog-Banf
+
+        SELECT banfn bnfpo
+               estkz bsart ekgrp
+               matnr werks lgort txz01
+               pstyp knttp flief lifnr bednr
+               menge meins preis peinh
+         FROM eban
+         INTO CORRESPONDING FIELDS OF TABLE i_eban
+         WHERE banfn IN s_banfn
+           AND ekgrp IN s_ekgrp
+           AND bsart IN s_bsart
+           AND matnr IN s_matnr
+           AND werks IN s_werks
+           AND lgort IN s_lgort
+           AND flief IN s_flief
+           AND lifnr IN s_lifnr
+           AND loekz EQ space
+           AND pstyp IN r_pstyp
+           AND banpr IN s_banpr
+           AND konnr IN s_konnr
+           AND statu EQ 'N'
+           AND ( flief NE space
+            OR   lifnr NE space )
+           AND bednr IN s_bednr
+           AND estkz NE 'B'.
+
+      ELSE.
+
+        IF p_dis EQ 'X'.             "Dispo-Banf
+
+          SELECT banfn bnfpo
+                 estkz bsart ekgrp
+                 matnr werks lgort txz01
+                 pstyp knttp flief lifnr bednr
+                 menge meins preis peinh
+                 frgkz frgst frggr konnr ktpnr
+            FROM eban
+            INTO CORRESPONDING FIELDS OF TABLE i_eban
+            WHERE banfn IN s_banfn
+              AND ekgrp IN s_ekgrp
+              AND bsart IN s_bsart
+              AND matnr IN s_matnr
+              AND werks IN s_werks
+              AND lgort IN s_lgort
+              AND flief IN s_flief
+              AND lifnr IN s_lifnr
+              AND loekz EQ space
+              AND statu EQ 'N'
+              AND pstyp IN r_pstyp
+              AND banpr IN s_banpr
+              AND konnr IN s_konnr
+              AND ( flief NE space
+               OR   lifnr NE space )
+              AND konnr NE space
+              AND estkz EQ 'B'
+              AND bednr IN s_bednr
+              AND ( ( frgkz EQ '2'
+                  AND frggr EQ '01'
+                  AND frgst EQ 'B1')
+                   OR frgkz EQ space ) .
+
+        ELSE.
+
+          IF p_mat EQ 'X' AND 1 = 2.             "Material-Banf / Pstyp leer
+
+            SELECT banfn bnfpo
+                   estkz bsart ekgrp
+                   matnr werks lgort txz01
+                   pstyp knttp flief lifnr bednr
+                   menge meins preis peinh
+             FROM eban
+             INTO CORRESPONDING FIELDS OF TABLE i_eban
+             WHERE banfn IN s_banfn
+               AND ekgrp IN s_ekgrp
+               AND bsart IN s_bsart
+               AND matnr IN s_matnr
+               AND werks IN s_werks
+               AND lgort IN s_lgort
+               AND flief IN s_flief
+               AND lifnr IN s_lifnr
+               AND loekz EQ space
+               AND statu EQ 'N'
+               AND pstyp IN r_pstyp
+               AND banpr IN s_banpr
+               AND konnr IN s_konnr
+               AND ( flief NE space
+                OR   lifnr NE space )
+               AND pstyp EQ '0'
+*          AND matnr ne space
+*             AND bednr NOT IN rtab
+               AND bednr IN s_bednr
+               AND estkz NE 'B'.
+
+          ELSE.
+
+            IF p_all EQ 'X'.            "alle anlisten
+
+              SELECT banfn bnfpo
+                     estkz bsart ekgrp
+                     matnr werks lgort txz01
+                     pstyp knttp flief lifnr bednr
+                     menge meins preis peinh
+                     frgkz frgst frggr konnr ktpnr
+                  FROM eban
+                  INTO CORRESPONDING FIELDS OF TABLE i_eban
+                  WHERE banfn IN s_banfn
+                    AND ekgrp IN s_ekgrp
+                    AND bsart IN s_bsart
+                    AND matnr IN s_matnr
+                    AND werks IN s_werks
+                    AND lgort IN s_lgort
+                    AND flief IN s_flief
+                    AND lifnr IN s_lifnr
+                    AND pstyp IN r_pstyp
+                    AND banpr IN s_banpr
+                    AND konnr IN s_konnr
+                    AND loekz EQ space
+                    AND bednr IN s_bednr
+                    AND statu EQ 'N'.
+
+            ENDIF.
+
+          ENDIF.
+
+        ENDIF.
+
+      ENDIF.
+
+    ENDIF.
+
+  ENDIF.
+
+  CLEAR   rspar.
+  REFRESH rspar.
+  FREE    rspar.
+
+  rspar-selname = 'P_POSERR'.
+  rspar-kind    = 'P'.
+  rspar-sign    = 'I'.
+  rspar-option  = 'EQ'.
+  rspar-low     = ' '.           "nur komplette BANF (fehlerfrei)
+  rspar-high    = ' '.
+  APPEND rspar.
+
+  CLEAR  rspar.
+  rspar-selname = 'P_DETPRO'.    "detailliertes Protokoll
+  rspar-kind    = 'P'.
+  rspar-sign    = 'I'.
+  rspar-option  = 'EQ'.
+  rspar-low     = p_detpro.
+  rspar-high    = ' '.
+  APPEND rspar.
+
+  CLEAR  rspar.
+  rspar-selname = 'P_TEST'.      "ME59N nur testen
+  rspar-kind    = 'P'.
+  rspar-sign    = 'I'.
+  rspar-option  = 'EQ'.
+  rspar-low     = p_test.
+  rspar-high    = ' '.
+  APPEND rspar.
+
+  CLEAR  rspar.
+  rspar-selname = 'P_GWERKS'.    "je Werk
+  rspar-kind    = 'P'.
+  rspar-sign    = 'I'.
+  rspar-option  = 'EQ'.
+  rspar-low     = 'X'.
+  rspar-high    = ' '.
+  APPEND rspar.
+
+  CLEAR  rspar.
+  rspar-selname = 'P_GBUKRS'.    "je Buchungskreis
+  rspar-kind    = 'P'.
+  rspar-sign    = 'I'.
+  rspar-option  = 'EQ'.
+  rspar-low     = 'X'.
+  rspar-high    = ' '.
+  APPEND rspar.
+
+  CLEAR  rspar.
+  rspar-selname = 'P_GBANFN'.    "je Banf
+  rspar-kind    = 'P'.
+  rspar-sign    = 'I'.
+  rspar-option  = 'EQ'.
+  rspar-low     = p_gbanfn.
+  rspar-high    = ' '.
+  APPEND rspar.
+
+  CLEAR  rspar.
+  rspar-selname = 'P_VRTYPK'.    "Kontrakte
+  rspar-kind    = 'P'.
+  rspar-sign    = 'I'.
+  rspar-option  = 'EQ'.
+  rspar-low     = p_vrtypk.
+  rspar-high    = ' '.
+  APPEND rspar.
+
+  CLEAR  rspar.
+
+* Festen Lieferanten übergeben
+  LOOP AT s_flief.
+    CLEAR  rspar.
+    rspar-selname = 'S_FLIEF'.    "je Banf
+    rspar-kind    = 'S'.
+    rspar-sign    = s_flief-sign.
+    rspar-option  = s_flief-option.
+    rspar-low     = s_flief-low.
+    rspar-high    = s_flief-high.
+    APPEND rspar.
+  ENDLOOP.
+
+  LOOP AT s_konnr.
+    CLEAR  rspar.
+    rspar-selname = 'S_KONNR'.
+    rspar-kind    = 'S'.
+    rspar-sign    = s_konnr-sign.
+    rspar-option  = s_konnr-option.
+    rspar-low     = s_konnr-low.
+    rspar-high    = s_konnr-high.
+    APPEND rspar.
+  ENDLOOP.
+
+  IF p_pm_kat EQ 'X'.              "PM-Katalog-Banf
+
+  ELSE.
+
+    IF gv_ekgrp IS INITIAL. "Nicht setzen , wenn EKGRP gepflegt ist
+      rspar-selname = 'P_GEKGRP'.    "je Einkäufer neue Bestellung
+      rspar-kind    = 'P'.
+      rspar-sign    = 'I'.
+      rspar-option  = 'EQ'.
+      rspar-low     = 'X'.
+      rspar-high    = ' '.
+
+      APPEND rspar.
+      CLEAR  rspar.
+    ENDIF.
+
+    rspar-selname = 'P_GLTSNR'.    "je Lieferanten-Teilsortiment
+    rspar-kind    = 'P'.
+    rspar-sign    = 'I'.
+    rspar-option  = 'EQ'.
+    rspar-low     = 'X'.
+    rspar-high    = ' '.
+
+* APPEND rspar.                "201401
+    CLEAR  rspar.
+
+    rspar-selname = 'P_GLGORT'.    "je Lagerort
+    rspar-kind    = 'P'.
+    rspar-sign    = 'I'.
+    rspar-option  = 'EQ'.
+    rspar-low     = 'X'.
+    rspar-high    = ' '.
+
+*APPEND rspar.                 "201401
+    CLEAR  rspar.
+
+    rspar-selname = 'P_GPSTYP'.    "je Positionstyp
+    rspar-kind    = 'P'.
+    rspar-sign    = 'I'.
+    rspar-option  = 'EQ'.
+    rspar-low     = 'X'.
+    rspar-high    = ' '.
+
+*APPEND rspar.                 "201401
+    CLEAR  rspar.
+
+*parameters: p_gbnfpo like rm06a-p_grupp.          "Requisition
+
+    rspar-selname = 'P_GKONNR'.     "je Kontrakt
+    rspar-kind    = 'P'.
+    rspar-sign    = 'I'.
+    rspar-option  = 'EQ'.
+    rspar-low     = 'X'.
+    rspar-high    = ' '.
+
+    APPEND rspar.
+    CLEAR  rspar.
+
+  ENDIF.
+
+  SORT i_eban BY banfn bnfpo.
+
+  LOOP AT i_eban.
+
+    AT NEW banfn.
+
+      CLEAR z_anz.
+      CLEAR y_gswrt.
+
+    ENDAT.
+
+    CLEAR z_aufnr.
+    CLEAR z_auart.
+
+    IF i_eban-knttp EQ 'F'.
+
+      IF p_ins    EQ 'X'
+      OR p_pm_kat EQ 'X'
+      OR p_all    EQ 'X'.
+
+        SELECT SINGLE aufnr
+          FROM ebkn INTO z_aufnr
+          WHERE banfn EQ i_eban-banfn
+            AND bnfpo EQ i_eban-bnfpo.
+
+        IF z_aufnr NE space.
+
+          SELECT SINGLE auart FROM aufk
+            INTO z_auart
+            WHERE aufnr EQ z_aufnr.
+
+        ENDIF.
+
+      ENDIF.
+
+    ENDIF.
+
+    IF p_dis EQ 'X'.
+
+      CLEAR z_info.
+      FREE  z_info.
+      REFRESH z_info.
+
+      IF i_eban-frgkz NE space OR
+         i_eban-frgst NE space OR
+         i_eban-frggr NE space.
+
+
+        CALL FUNCTION 'BAPI_REQUISITION_GETRELINFO'
+          EXPORTING
+            number               = i_eban-banfn
+            item                 = i_eban-bnfpo
+            rel_code             = 'L1'
+          TABLES
+            general_release_info = z_info
+*           RELEASE_PREREQUISITES        =
+*           RELEASE_ALREADY_POSTED       =
+*           RELEASE_FINAL        =
+            return               = z_return.
+
+        CHECK z_info-rel_code EQ 'L1'.
+
+      ENDIF.
+
+    ENDIF.
+
+    x_gswrt = i_eban-preis * i_eban-menge.
+    z_gswrt = x_gswrt / i_eban-peinh.
+
+    y_gswrt = y_gswrt + z_gswrt.        "Gesamtwert aller Banf-Pos
+
+    IF p_liste EQ 'X'.
+
+      WRITE: / i_eban-banfn,
+               i_eban-bnfpo,
+               i_eban-estkz,
+               i_eban-bsart,
+               i_eban-ekgrp,
+               i_eban-matnr,
+               i_eban-werks,
+               i_eban-lgort,
+               i_eban-txz01,
+               i_eban-pstyp,
+               i_eban-knttp,
+               i_eban-flief,
+               i_eban-lifnr,
+               i_eban-menge,
+               i_eban-meins,
+               i_eban-preis,
+               i_eban-peinh,
+               z_gswrt,
+               z_auart,
+               z_aufnr,
+               i_eban-bednr,
+               i_eban-konnr NO-ZERO,
+               i_eban-ktpnr NO-ZERO.
+
+    ELSE.
+
+      CHECK z_gswrt LE p_maxw.
+      CHECK z_gswrt GT 0.
+
+      CHECK p_all NE 'X'.
+
+      IF p_pm_kat EQ 'X'.
+        CHECK z_auart(2)      EQ 'PM'.
+*      CHECK i_eban-bednr    EQ 'SOURC_OCI'.
+      ENDIF.
+
+      IF p_dis EQ 'X'.
+        CHECK i_eban-estkz EQ 'B'.
+      ELSE.
+        CHECK i_eban-estkz NE 'B'.
+      ENDIF.
+
+      CHECK i_eban-flief NE space
+    OR i_eban-lifnr NE space.
+
+      z_anz = z_anz + 1.
+
+
+    ENDIF.
+
+    AT END OF banfn.
+
+      IF z_anz GT 0 AND
+         y_gswrt LE p_maxw.
+
+*======================================================================
+* B3-FREIGABE 2: FREIGABE AM ENDE DER BANF AUSFÜHREN
+* Die Banf unterliegt der Gesamtfreigabe (wie in ME54N): B3 wird für die
+* gesamte BANF mit BAPI_REQUISITION_RELEASE_GEN gesetzt (einmal je BANF).
+* Der COMMIT erfolgt direkt danach, bevor die BANF an RM06BB30 bzw.
+* ME59N übergeben wird.
+*======================================================================
+        IF p_b3 = 'X'.  "Wenn auf dem Selektionsbild „Automatische B3-Freigabe“ gewählt wurde, gib die aktuelle BANF mit dem Freigabecode B3 frei
+
+          REFRESH z_return.
+          CLEAR z_return.
+
+          CALL FUNCTION 'BAPI_REQUISITION_RELEASE_GEN' "Gib BANF mit Freigabecode B3 frei.
+            EXPORTING
+              number   = i_eban-banfn
+              rel_code = 'B3'
+            TABLES
+              return   = z_return.
+
+
+          CALL FUNCTION 'BAPI_TRANSACTION_COMMIT' "die Änderungen verbindlich speichern.
+            EXPORTING
+              wait = 'X'.
+
+        ENDIF.
+
+        IF p_pm_kat = 'X' AND z_aufnr IS NOT INITIAL. "wenn PM-Katalog-BANF, kenne ich den dazugehörigen PM-Auftrag?
+          CLEAR: s_aufnr.
+          s_aufnr-aufnr  = z_aufnr.
+          s_aufnr-banfn  = i_eban-banfn.
+          APPEND s_aufnr TO i_aufnr. "wenn mehrere Banfen zu einem Auftrag, schreibe in int. Tabelle.
+
+          z_sel = z_sel + 1.
+        ELSE.
+            "Aufbau Selektionsparameter für Übergabe an RM06BB30.
+          rspar-selname = 'S_BANFN'.        "Wir wollen beim anschließend aufgerufenen Report das Selektionsfeld S_BANFN befüllen.
+          rspar-kind    = 'S'.              "S = Select Option
+          rspar-sign    = 'I'.              "I=Include. Die BANF soll in die Auswahl eingeschlossen werden.
+          rspar-option  = 'EQ'.             "Equal, die BANF Nr. muss genau der ang. Nummer entsprechen.
+          rspar-low     = i_eban-banfn.     "hier wird die BANF Nr. gesetzt.
+          rspar-high    = ' '.              "High bleibt leer
+
+          z_sel = z_sel + 1.
+
+          APPEND rspar.
+          CLEAR  rspar.
+
+        ENDIF.
+
+      ENDIF.
+
+    ENDAT.
+
+  ENDLOOP.
+
+  IF z_sel EQ 0.
+
+    CLEAR   rspar.
+    REFRESH rspar.
+    FREE    rspar.
+
+  ELSE.
+
+    IF p_liste NE 'X'.
+
+      EXPORT gv_bsart TO MEMORY ID 'YME59N_BSART'.
+
+      IF gv_ekgrp IS NOT INITIAL.
+        EXPORT gv_ekgrp TO MEMORY ID 'YME59N_EKGRP'.
+      ENDIF.
+
+      IF p_pm_kat = 'X' AND i_aufnr IS NOT INITIAL.
+        SORT i_aufnr.
+        LOOP AT i_aufnr INTO s_aufnr.
+          AT FIRST.
+            i_rspar[] = rspar[].  " Parametern sichern
+          ENDAT.
+          AT NEW aufnr.
+            rspar[] = i_rspar[].
+          ENDAT.
+          CLEAR  rspar.
+          rspar-selname = 'S_BANFN'.
+          rspar-kind    = 'S'.
+          rspar-sign    = 'I'.
+          rspar-option  = 'EQ'.
+          rspar-low     = s_aufnr-banfn.
+          rspar-high    = ' '.
+          APPEND rspar.
+
+          AT END OF aufnr.
+            SUBMIT rm06bb30 WITH SELECTION-TABLE rspar AND RETURN.
+          ENDAT.
+        ENDLOOP.
+      ELSE.
+
+        SUBMIT rm06bb30 WITH SELECTION-TABLE rspar.
+      ENDIF.
+
+    ENDIF.
+
+  ENDIF.
