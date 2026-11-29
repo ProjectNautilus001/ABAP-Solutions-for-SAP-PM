@@ -1,0 +1,596 @@
+*&---------------------------------------------------------------------*
+*& Report  ZUSTVA_XML_EXPORT
+*&---------------------------------------------------------------------*
+*& Liest eine lokal exportierte RFUMSV00-Textliste ein, wertet den
+*& Abschnitt "Saldo pro Buchungskreis" aus und erzeugt eine UStVA-XML.
+*&
+*& Korrekturen:
+*& - Trennzeichen ist "|" und nicht "\|"
+*& - Diagnoseprotokoll bei leerem Parsergebnis
+*& - Feldanzahl wird protokolliert
+*& - Abschnittsanfang und Abschnittsende werden protokolliert
+*& - Abbruch erfolgt nach Ausgabe der Diagnose, nicht per MESSAGE E
+*& - XML-Ausgabe in UTF-8; Konverterfehler werden abgefangen
+*&---------------------------------------------------------------------*
+REPORT y_ustva_xml_export.
+
+*---------------------------------------------------------------------*
+* Selektionsbild
+*---------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-001.
+PARAMETERS:
+  p_infile TYPE string LOWER CASE OBLIGATORY,
+  p_stnr   TYPE char13 OBLIGATORY,
+  p_outfil TYPE string LOWER CASE
+           DEFAULT 'C:\temp\ustva.xml',
+  p_debug  AS CHECKBOX DEFAULT 'X'.
+SELECTION-SCREEN END OF BLOCK b1.
+
+*---------------------------------------------------------------------*
+* Typen
+*---------------------------------------------------------------------*
+TYPES:
+  BEGIN OF ty_saldo_zeile,
+    bukrs      TYPE bukrs,
+    vorgang    TYPE char3,
+    stkz       TYPE char2,
+    basis      TYPE p LENGTH 13 DECIMALS 2,
+    abzufuehr  TYPE p LENGTH 13 DECIMALS 2,
+    abzugsfae  TYPE p LENGTH 13 DECIMALS 2,
+  END OF ty_saldo_zeile,
+  tt_saldo_zeile TYPE STANDARD TABLE OF ty_saldo_zeile WITH EMPTY KEY,
+
+  BEGIN OF ty_kz_wert,
+    kz   TYPE char4,
+    wert TYPE p LENGTH 13 DECIMALS 2,
+  END OF ty_kz_wert,
+  tt_kz_wert TYPE STANDARD TABLE OF ty_kz_wert WITH KEY kz,
+
+  BEGIN OF ty_map,
+    vorgang         TYPE char3,
+    stkz            TYPE char2,
+    kz_basis        TYPE char4,
+    kz_abzufuehren  TYPE char4,
+    kz_abzugsfaehig TYPE char4,
+  END OF ty_map,
+  tt_map TYPE STANDARD TABLE OF ty_map WITH EMPTY KEY,
+
+  tt_diag TYPE STANDARD TABLE OF string WITH EMPTY KEY.
+
+*---------------------------------------------------------------------*
+* Globale Daten
+*---------------------------------------------------------------------*
+DATA:
+  gt_saldo    TYPE tt_saldo_zeile,
+  gt_kz_wert  TYPE tt_kz_wert,
+  gt_diag     TYPE tt_diag,
+  gv_xml      TYPE string,
+  gv_gjahr    TYPE gjahr,
+  gv_monat    TYPE monat,
+  gv_bukrs    TYPE bukrs.
+
+*---------------------------------------------------------------------*
+* Hauptablauf
+*---------------------------------------------------------------------*
+START-OF-SELECTION.
+
+  PERFORM upload_and_parse
+    USING    p_infile
+    CHANGING gt_saldo
+             gv_gjahr
+             gv_monat
+             gv_bukrs
+             gt_diag.
+
+  IF gt_saldo IS INITIAL.
+    PERFORM display_diagnosis USING gt_diag.
+    WRITE: / 'Keine auswertbaren Zeilen im Abschnitt',
+             '"Saldo pro Buchungskreis" gefunden.'.
+    RETURN.
+  ENDIF.
+
+  PERFORM map_to_kz
+    USING    gt_saldo
+    CHANGING gt_kz_wert.
+
+  PERFORM build_xml
+    USING    gv_gjahr
+             gv_monat
+             p_stnr
+             gt_kz_wert
+    CHANGING gv_xml.
+
+  PERFORM save_utf8
+    USING gv_xml
+          p_outfil.
+
+  MESSAGE |Datei { p_outfil } erzeugt (BuKr { gv_bukrs }, { gv_gjahr }/{ gv_monat })|
+    TYPE 'S'.
+
+*&---------------------------------------------------------------------*
+*& Form UPLOAD_AND_PARSE
+*&---------------------------------------------------------------------*
+FORM upload_and_parse
+  USING    pu_file  TYPE string
+  CHANGING ct_saldo TYPE tt_saldo_zeile
+           cv_gjahr TYPE gjahr
+           cv_monat TYPE monat
+           cv_bukrs TYPE bukrs
+           ct_diag  TYPE tt_diag.
+
+  DATA:
+    lt_raw          TYPE STANDARD TABLE OF string,
+    lt_fields       TYPE STANDARD TABLE OF string,
+    lv_line         TYPE string,
+    lv_diag         TYPE string,
+    lv_num_flds     TYPE i,
+    lv_line_no      TYPE i,
+    lv_saldo_lines  TYPE i,
+    lv_valid_lines  TYPE i,
+    lv_section_found TYPE abap_bool VALUE abap_false,
+    lv_in_saldo     TYPE abap_bool VALUE abap_false,
+    ls_saldo        TYPE ty_saldo_zeile,
+    lv_bukrs_str    TYPE string,
+    lv_vorgang      TYPE string,
+    lv_stkz         TYPE string,
+    lv_f_basis      TYPE string,
+    lv_f_abzuf      TYPE string,
+    lv_f_abzug      TYPE string,
+    lv_tag          TYPE string,
+    lv_mon          TYPE string,
+    lv_jahr         TYPE string.
+
+  CLEAR:
+    ct_saldo,
+    ct_diag,
+    cv_gjahr,
+    cv_monat,
+    cv_bukrs.
+
+  cl_gui_frontend_services=>gui_upload(
+    EXPORTING
+      filename                 = pu_file
+      filetype                 = 'ASC'
+    CHANGING
+      data_tab                 = lt_raw
+    EXCEPTIONS
+      file_open_error          = 1
+      file_read_error          = 2
+      no_batch                 = 3
+      gui_refuse_filetransfer  = 4
+      invalid_type             = 5
+      no_authority             = 6
+      unknown_error            = 7
+      bad_data_format          = 8
+      header_not_allowed       = 9
+      separator_not_allowed    = 10
+      header_too_long          = 11
+      unknown_dp_error         = 12
+      access_denied            = 13
+      dp_out_of_memory         = 14
+      disk_full                = 15
+      dp_timeout               = 16
+      OTHERS                   = 17 ).
+
+  IF sy-subrc <> 0.
+    lv_diag = |GUI_UPLOAD fehlgeschlagen, SY-SUBRC = { sy-subrc }|.
+    APPEND lv_diag TO ct_diag.
+    RETURN.
+  ENDIF.
+
+  lv_diag = |Datei gelesen: { lines( lt_raw ) } Zeilen|.
+  APPEND lv_diag TO ct_diag.
+
+  LOOP AT lt_raw INTO lv_line.
+    ADD 1 TO lv_line_no.
+
+    " Meldezeitraum aus der Kopfzeile ermitteln
+    IF cv_gjahr IS INITIAL AND lv_line CS 'Meldedatum'.
+      CLEAR: lv_tag, lv_mon, lv_jahr.
+
+      FIND REGEX 'bis ([0-9]{2})\.([0-9]{2})\.([0-9]{4})'
+        IN lv_line
+        SUBMATCHES lv_tag lv_mon lv_jahr.
+
+      IF sy-subrc = 0.
+        cv_monat = lv_mon.
+        cv_gjahr = lv_jahr.
+        lv_diag = |Meldezeitraum erkannt: { cv_gjahr }/{ cv_monat }|.
+        APPEND lv_diag TO ct_diag.
+      ENDIF.
+    ENDIF.
+
+    " Beginn des gesuchten Abschnitts
+    IF lv_line CS 'Saldo pro Buchungskreis'.
+      lv_section_found = abap_true.
+      lv_in_saldo = abap_true.
+      lv_diag = |Abschnitt in Zeile { lv_line_no } gefunden|.
+      APPEND lv_diag TO ct_diag.
+      CONTINUE.
+    ENDIF.
+
+    " Ende des gesuchten Abschnitts
+    IF lv_in_saldo = abap_true
+       AND lv_line CS 'Salden aller Buchungskreise'.
+      lv_in_saldo = abap_false.
+      lv_diag = |Abschnitt endet vor Zeile { lv_line_no }|.
+      APPEND lv_diag TO ct_diag.
+      CONTINUE.
+    ENDIF.
+
+    IF lv_in_saldo = abap_false.
+      CONTINUE.
+    ENDIF.
+
+    ADD 1 TO lv_saldo_lines.
+
+    " Nur Zeilen mit echtem senkrechten Strich verarbeiten.
+    " Wichtig: Das Trennzeichen lautet '|' und NICHT '\|'.
+    IF lv_line NA '|'.
+      IF p_debug = abap_true.
+        lv_diag = |Zeile { lv_line_no }: kein Trennzeichen|.
+        APPEND lv_diag TO ct_diag.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+
+    CLEAR lt_fields.
+    SPLIT lv_line AT '|' INTO TABLE lt_fields.
+    lv_num_flds = lines( lt_fields ).
+
+    IF p_debug = abap_true.
+      lv_diag = |Zeile { lv_line_no }: { lv_num_flds } Felder|.
+      APPEND lv_diag TO ct_diag.
+    ENDIF.
+
+    " Erwartetes Layout:
+    " 1 leer, 2 BuKr, 3 Vor, 4 St, 5 Bedeutung, 6 Satz,
+    " 7 Basis, 8 Abzuführen, 9 Abzugsfähig, 10 Saldo, 11 leer
+    IF lv_num_flds < 10.
+      IF p_debug = abap_true.
+        lv_diag = |Zeile { lv_line_no } verworfen: weniger als 10 Felder|.
+        APPEND lv_diag TO ct_diag.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+
+    lv_bukrs_str = lt_fields[ 2 ].
+    CONDENSE lv_bukrs_str NO-GAPS.
+
+    " Kopf-, Zwischen- und Summenzeilen ausfiltern
+    IF lv_bukrs_str IS INITIAL
+       OR lv_bukrs_str CN '0123456789'.
+      IF p_debug = abap_true.
+        lv_diag = |Zeile { lv_line_no } verworfen: BuKr "{ lv_bukrs_str }"|.
+        APPEND lv_diag TO ct_diag.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+
+    lv_vorgang = lt_fields[ 3 ].
+    CONDENSE lv_vorgang NO-GAPS.
+
+    lv_stkz = lt_fields[ 4 ].
+    CONDENSE lv_stkz NO-GAPS.
+
+    " Nur echte Detailzeilen übernehmen
+    IF lv_vorgang IS INITIAL OR lv_stkz IS INITIAL.
+      IF p_debug = abap_true.
+        lv_diag = |Zeile { lv_line_no } verworfen: Vorgang oder St leer|.
+        APPEND lv_diag TO ct_diag.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+
+    CLEAR ls_saldo.
+    ls_saldo-bukrs   = lv_bukrs_str.
+    ls_saldo-vorgang = lv_vorgang.
+    ls_saldo-stkz    = lv_stkz.
+
+    lv_f_basis = lt_fields[ 7 ].
+    lv_f_abzuf = lt_fields[ 8 ].
+    lv_f_abzug = lt_fields[ 9 ].
+
+    PERFORM parse_de_number USING lv_f_basis CHANGING ls_saldo-basis.
+    PERFORM parse_de_number USING lv_f_abzuf CHANGING ls_saldo-abzufuehr.
+    PERFORM parse_de_number USING lv_f_abzug CHANGING ls_saldo-abzugsfae.
+
+    APPEND ls_saldo TO ct_saldo.
+    ADD 1 TO lv_valid_lines.
+
+    IF cv_bukrs IS INITIAL.
+      cv_bukrs = ls_saldo-bukrs.
+    ENDIF.
+
+    IF p_debug = abap_true.
+      lv_diag = |Zeile { lv_line_no } übernommen: { ls_saldo-bukrs }/{ ls_saldo-vorgang }/{ ls_saldo-stkz }|.
+      APPEND lv_diag TO ct_diag.
+    ENDIF.
+  ENDLOOP.
+
+  IF lv_section_found = abap_false.
+    APPEND 'Abschnitt "Saldo pro Buchungskreis" nicht gefunden' TO ct_diag.
+  ENDIF.
+
+  lv_diag = |Zeilen im Abschnitt: { lv_saldo_lines }, übernommen: { lv_valid_lines }|.
+  APPEND lv_diag TO ct_diag.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form DISPLAY_DIAGNOSIS
+*&---------------------------------------------------------------------*
+FORM display_diagnosis USING it_diag TYPE tt_diag.
+
+  DATA lv_diag TYPE string.
+
+  FORMAT COLOR COL_HEADING INTENSIFIED ON.
+  WRITE: / 'Diagnose Parser ZUSTVA_XML_EXPORT'.
+  FORMAT RESET.
+  ULINE.
+
+  LOOP AT it_diag INTO lv_diag.
+    WRITE: / lv_diag.
+  ENDLOOP.
+
+  ULINE.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form PARSE_DE_NUMBER
+*&---------------------------------------------------------------------*
+FORM parse_de_number
+  USING    iv_str TYPE string
+  CHANGING cv_val TYPE p.
+
+  DATA:
+    lv_str TYPE string,
+    lv_neg TYPE abap_bool VALUE abap_false,
+    lv_len TYPE i,
+    lv_off TYPE i.
+
+  CLEAR cv_val.
+  lv_str = iv_str.
+  CONDENSE lv_str NO-GAPS.
+
+  IF lv_str IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  lv_len = strlen( lv_str ).
+
+  IF lv_len > 0.
+    lv_off = lv_len - 1.
+    IF lv_str+lv_off(1) = '-'.
+      lv_neg = abap_true.
+      SUBTRACT 1 FROM lv_len.
+      lv_str = lv_str(lv_len).
+    ENDIF.
+  ENDIF.
+
+  REPLACE ALL OCCURRENCES OF '.' IN lv_str WITH ''.
+  REPLACE ALL OCCURRENCES OF ',' IN lv_str WITH '.'.
+
+  IF lv_str IS INITIAL OR lv_str CN '0123456789.'.
+    RETURN.
+  ENDIF.
+
+  cv_val = lv_str.
+
+  IF lv_neg = abap_true.
+    cv_val = cv_val * -1.
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form MAP_TO_KZ
+*&---------------------------------------------------------------------*
+FORM map_to_kz
+  USING    it_saldo   TYPE tt_saldo_zeile
+  CHANGING ct_kz_wert TYPE tt_kz_wert.
+
+  DATA:
+    lt_map   TYPE tt_map,
+    ls_map   TYPE ty_map,
+    ls_saldo TYPE ty_saldo_zeile.
+
+  CLEAR ct_kz_wert.
+
+  CLEAR ls_map.
+  ls_map-vorgang  = 'MWS'.
+  ls_map-stkz     = 'M9'.
+  ls_map-kz_basis = '81'.
+  APPEND ls_map TO lt_map.
+
+  CLEAR ls_map.
+  ls_map-vorgang          = 'VST'.
+  ls_map-stkz             = '19'.
+  ls_map-kz_abzugsfaehig  = '66'.
+  APPEND ls_map TO lt_map.
+
+  CLEAR ls_map.
+  ls_map-vorgang         = 'ESA'.
+  ls_map-stkz            = 'E9'.
+  ls_map-kz_basis        = '89'.
+  ls_map-kz_abzufuehren  = '89'.
+  APPEND ls_map TO lt_map.
+
+  CLEAR ls_map.
+  ls_map-vorgang          = 'ESE'.
+  ls_map-stkz             = 'E9'.
+  ls_map-kz_abzugsfaehig  = '61'.
+  APPEND ls_map TO lt_map.
+
+  LOOP AT it_saldo INTO ls_saldo.
+    READ TABLE lt_map INTO ls_map
+      WITH KEY vorgang = ls_saldo-vorgang
+               stkz    = ls_saldo-stkz.
+
+    IF sy-subrc <> 0.
+      CONTINUE.
+    ENDIF.
+
+    IF ls_map-kz_basis IS NOT INITIAL.
+      PERFORM add_to_kz
+        USING    ls_map-kz_basis
+                 ls_saldo-basis
+        CHANGING ct_kz_wert.
+    ENDIF.
+
+    IF ls_map-kz_abzufuehren IS NOT INITIAL.
+      PERFORM add_to_kz
+        USING    ls_map-kz_abzufuehren
+                 ls_saldo-abzufuehr
+        CHANGING ct_kz_wert.
+    ENDIF.
+
+    IF ls_map-kz_abzugsfaehig IS NOT INITIAL.
+      PERFORM add_to_kz
+        USING    ls_map-kz_abzugsfaehig
+                 ls_saldo-abzugsfae
+        CHANGING ct_kz_wert.
+    ENDIF.
+  ENDLOOP.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form ADD_TO_KZ
+*&---------------------------------------------------------------------*
+FORM add_to_kz
+  USING    pu_kz      TYPE char4
+           pu_betrag  TYPE p
+  CHANGING ct_kz_wert TYPE tt_kz_wert.
+
+  DATA ls_kz TYPE ty_kz_wert.
+
+  READ TABLE ct_kz_wert INTO ls_kz WITH KEY kz = pu_kz.
+
+  IF sy-subrc = 0.
+    ls_kz-wert = ls_kz-wert + pu_betrag.
+    MODIFY ct_kz_wert FROM ls_kz INDEX sy-tabix.
+  ELSE.
+    CLEAR ls_kz.
+    ls_kz-kz   = pu_kz.
+    ls_kz-wert = pu_betrag.
+    APPEND ls_kz TO ct_kz_wert.
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form BUILD_XML
+*&---------------------------------------------------------------------*
+FORM build_xml
+  USING    pu_gjahr    TYPE gjahr
+           pu_monat    TYPE monat
+           pu_stnr     TYPE char13
+           pt_kz_wert  TYPE tt_kz_wert
+  CHANGING cv_xml      TYPE string.
+
+  DATA:
+    lv_kz_block TYPE string,
+    lv_wert_str TYPE string,
+    ls_kz       TYPE ty_kz_wert.
+
+  CLEAR: cv_xml, lv_kz_block.
+
+  LOOP AT pt_kz_wert INTO ls_kz.
+    lv_wert_str = |{ ls_kz-wert DECIMALS = 2 }|.
+    REPLACE ALL OCCURRENCES OF ',' IN lv_wert_str WITH '.'.
+    CONDENSE lv_wert_str NO-GAPS.
+
+    lv_kz_block = lv_kz_block &&
+      |<Kz{ ls_kz-kz }>{ lv_wert_str }</Kz{ ls_kz-kz }>|.
+  ENDLOOP.
+
+  cv_xml =
+    |<?xml version="1.0" encoding="UTF-8" standalone="no"?>| &&
+    |<Anmeldungssteuern xmlns="http://finkonsens.de/elster/elsteranmeldung/ustva/v2023" version="2023">| &&
+    |<Erstellungsdatum>{ sy-datum }</Erstellungsdatum>| &&
+    |<Steuerfall>| &&
+    |<Umsatzsteuervoranmeldung>| &&
+    |<Jahr>{ pu_gjahr }</Jahr>| &&
+    |<Zeitraum>{ pu_monat }</Zeitraum>| &&
+    |<Steuernummer>{ pu_stnr }</Steuernummer>| &&
+    lv_kz_block &&
+    |</Umsatzsteuervoranmeldung>| &&
+    |</Steuerfall>| &&
+    |</Anmeldungssteuern>|.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form SAVE_UTF8
+*&---------------------------------------------------------------------*
+FORM save_utf8
+  USING pu_xml  TYPE string
+        pu_path TYPE string.
+
+  DATA:
+    lo_conv    TYPE REF TO cl_abap_conv_out_ce,
+    lx_root    TYPE REF TO cx_root,
+    lv_xstring TYPE xstring,
+    lt_bin     TYPE solix_tab,
+    lv_len     TYPE i,
+    lv_text    TYPE string.
+
+  TRY.
+      lo_conv = cl_abap_conv_out_ce=>create(
+        encoding = 'UTF-8' ).
+
+      lo_conv->convert(
+        EXPORTING
+          data   = pu_xml
+        IMPORTING
+          buffer = lv_xstring ).
+
+    CATCH cx_root INTO lx_root.
+      lv_text = lx_root->get_text( ).
+      MESSAGE lv_text TYPE 'E'.
+      RETURN.
+  ENDTRY.
+
+  CALL FUNCTION 'SCMS_XSTRING_TO_BINARY'
+    EXPORTING
+      buffer        = lv_xstring
+    IMPORTING
+      output_length = lv_len
+    TABLES
+      binary_tab    = lt_bin.
+
+  cl_gui_frontend_services=>gui_download(
+    EXPORTING
+      bin_filesize             = lv_len
+      filename                 = pu_path
+      filetype                 = 'BIN'
+    CHANGING
+      data_tab                 = lt_bin
+    EXCEPTIONS
+      file_write_error         = 1
+      no_batch                 = 2
+      gui_refuse_filetransfer  = 3
+      invalid_type             = 4
+      no_authority             = 5
+      unknown_error            = 6
+      header_not_allowed       = 7
+      separator_not_allowed    = 8
+      filesize_not_allowed     = 9
+      header_too_long          = 10
+      unknown_dp_error         = 11
+      access_denied            = 12
+      dp_out_of_memory         = 13
+      disk_full                = 14
+      dp_timeout               = 15
+      file_not_found           = 16
+      dataprovider_exception   = 17
+      control_flush_error      = 18
+      OTHERS                   = 19 ).
+
+  IF sy-subrc <> 0.
+    MESSAGE 'Fehler beim Schreiben der XML-Datei' TYPE 'E'.
+  ENDIF.
+
+ENDFORM.
