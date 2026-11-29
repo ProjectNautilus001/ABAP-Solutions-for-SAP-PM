@@ -1,0 +1,643 @@
+*&---------------------------------------------------------------------*
+*& Report  Y_PM_WPLAN_KOSTEN
+*&---------------------------------------------------------------------*
+*& Plan-/Ist-Kosten der Instandhaltungsaufträge aus Wartungsplänen
+*& - Auftragsabgrenzung: AFIH-WARPL gefüllt (Wartungsplanauftrag)
+*& - Technischer Platz: ILOA-TPLNR über AFIH-ILOAN
+*& - Kosten: COSP (primär) und COSS (sekundär), Kostenjahr, Perioden 1-16
+*& - Auswertung: alle Kostenarten (gesamt) und interne Kostenarten
+*& Ungetestet - bitte zuerst im Entwicklungssystem prüfen.
+*&---------------------------------------------------------------------*
+*&
+*& Author     : Student, Christian
+*& date       : 01.10.2026
+*& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
+*&              Sonstiges/others  ( )                  Modulpool   ( )
+*&
+*----------------------------------------------------------------------*
+* Änderungshistorie                                                    *
+* Datum      Benutzer:                  Grund                          *
+* ---------- ----------------- --------------------------------------- *
+*&---------------------------------------------------------------------*
+REPORT Y_PM_WPLAN_KOSTEN.
+
+TABLES: aufk, afih, afko, cosp.
+
+*----------------------------------------------------------------------*
+* Typen und globale Daten
+*----------------------------------------------------------------------*
+TYPES: ty_wert TYPE p LENGTH 15 DECIMALS 2.
+
+TYPES: BEGIN OF ty_ord,
+         aufnr TYPE aufk-aufnr,
+         auart TYPE aufk-auart,
+         ktext TYPE aufk-ktext,
+         objnr TYPE aufk-objnr,
+         werks TYPE aufk-werks,
+         kostv TYPE aufk-kostv,
+         warpl TYPE afih-warpl,
+         wapos TYPE afih-wapos,
+         ingpr TYPE afih-ingpr,
+         tplnr TYPE iloa-tplnr,
+         gstrp TYPE afko-gstrp,
+         gltrp TYPE afko-gltrp,
+         idat2 TYPE aufk-idat2,
+         bezdt TYPE sy-datum,
+         datart TYPE c LENGTH 12,
+       END OF ty_ord.
+
+TYPES: BEGIN OF ty_sum,
+         objnr TYPE aufk-objnr,
+         kstar TYPE cosp-kstar,
+         plan  TYPE ty_wert,
+         ist   TYPE ty_wert,
+       END OF ty_sum.
+
+TYPES: BEGIN OF ty_cost,
+         objnr  TYPE cosp-objnr,
+         wrttp  TYPE cosp-wrttp,
+         kstar  TYPE cosp-kstar,
+         vrgng  TYPE cosp-vrgng,
+         wkg001 TYPE cosp-wkg001,
+         wkg002 TYPE cosp-wkg002,
+         wkg003 TYPE cosp-wkg003,
+         wkg004 TYPE cosp-wkg004,
+         wkg005 TYPE cosp-wkg005,
+         wkg006 TYPE cosp-wkg006,
+         wkg007 TYPE cosp-wkg007,
+         wkg008 TYPE cosp-wkg008,
+         wkg009 TYPE cosp-wkg009,
+         wkg010 TYPE cosp-wkg010,
+         wkg011 TYPE cosp-wkg011,
+         wkg012 TYPE cosp-wkg012,
+         wkg013 TYPE cosp-wkg013,
+         wkg014 TYPE cosp-wkg014,
+         wkg015 TYPE cosp-wkg015,
+         wkg016 TYPE cosp-wkg016,
+       END OF ty_cost.
+
+TYPES: BEGIN OF ty_out,
+         warpl     TYPE afih-warpl,
+         wapos     TYPE afih-wapos,
+         aufnr     TYPE aufk-aufnr,
+         auart     TYPE aufk-auart,
+         ktext     TYPE aufk-ktext,
+         tplnr     TYPE iloa-tplnr,
+         kostv     TYPE aufk-kostv,
+         bezdt     TYPE sy-datum,
+         datart    TYPE c LENGTH 12,
+         kstar     TYPE cosp-kstar,
+         anz       TYPE i,
+         plan_int  TYPE ty_wert,
+         ist_int   TYPE ty_wert,
+         abw       TYPE ty_wert,
+         abw_proz  TYPE p LENGTH 7 DECIMALS 1,
+         plan_ges  TYPE ty_wert,
+         ist_ges   TYPE ty_wert,
+         rest_plan TYPE ty_wert,
+         rest_ist  TYPE ty_wert,
+         kennz     TYPE c LENGTH 25,
+       END OF ty_out.
+
+DATA: gr_loekz TYPE RANGE OF aufk-loekz,
+      gt_ord TYPE STANDARD TABLE OF ty_ord,
+      gt_sum TYPE SORTED TABLE OF ty_sum WITH UNIQUE KEY objnr kstar,
+      gt_out TYPE STANDARD TABLE OF ty_out,
+      go_alv TYPE REF TO cl_salv_table.
+
+*----------------------------------------------------------------------*
+* Selektionsbild
+*----------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE text-b01.
+SELECT-OPTIONS: s_werks FOR aufk-werks,
+                s_auart FOR aufk-auart,
+                s_kostv FOR aufk-kostv,
+                s_aufnr FOR aufk-aufnr,
+                s_warpl FOR afih-warpl,
+                s_wapos FOR afih-wapos,
+                s_ingpr FOR afih-ingpr.
+SELECTION-SCREEN END OF BLOCK b1.
+
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE text-b02.
+PARAMETERS:     p_gjahr TYPE cosp-gjahr,
+                p_versn TYPE cosp-versn DEFAULT '000' OBLIGATORY.
+SELECT-OPTIONS: s_kint  FOR cosp-kstar,
+                s_vexcl FOR cosp-vrgng.
+SELECTION-SCREEN END OF BLOCK b2.
+
+SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE text-b03.
+PARAMETERS: p_nopl  AS CHECKBOX,
+            p_noloe AS CHECKBOX DEFAULT 'X',
+            p_alle  AS CHECKBOX,
+            p_verd  AS CHECKBOX,
+            p_kart  AS CHECKBOX.
+SELECTION-SCREEN END OF BLOCK b3.
+
+*----------------------------------------------------------------------*
+* Plausibilitaetspruefung
+*----------------------------------------------------------------------*
+AT SELECTION-SCREEN.
+  IF s_aufnr[] IS INITIAL AND p_gjahr IS INITIAL.
+    MESSAGE 'Bitte Selektionsjahr oder mindestens einen Auftrag angeben' TYPE 'E'.
+  ENDIF.
+
+*----------------------------------------------------------------------*
+* Klasse
+*----------------------------------------------------------------------*
+CLASS lcl_report DEFINITION FINAL.
+  PUBLIC SECTION.
+    CLASS-METHODS:
+      run,
+      on_double_click FOR EVENT double_click OF cl_salv_events_table
+        IMPORTING row column.
+  PRIVATE SECTION.
+    CLASS-METHODS:
+      check_authority RETURNING VALUE(rv_ok) TYPE abap_bool,
+      select_orders,
+      read_costs,
+      add_costs IMPORTING it_cost TYPE STANDARD TABLE,
+      build_output,
+      add_row IMPORTING is_out TYPE ty_out,
+      display,
+      set_text IMPORTING iv_col TYPE lvc_fname
+                         iv_txt TYPE scrtext_l
+               RAISING   cx_salv_not_found.
+ENDCLASS.
+
+CLASS lcl_report IMPLEMENTATION.
+
+  METHOD run.
+    DATA ls_loekz LIKE LINE OF gr_loekz.
+
+    IF check_authority( ) = abap_false.
+      MESSAGE 'Keine Berechtigung' TYPE 'S' DISPLAY LIKE 'E'.
+      RETURN.
+    ENDIF.
+
+    IF p_noloe = abap_true.
+      ls_loekz-sign   = 'I'.
+      ls_loekz-option = 'EQ'.
+      ls_loekz-low    = space.
+      APPEND ls_loekz TO gr_loekz.
+    ENDIF.
+
+    " Zwei Betriebsarten:
+    " 1. Auftragsliste gefuellt: genau diese Auftraege, kein Jahresfilter.
+    " 2. Auftragsliste leer: IW38-nahe Auswahl ueber das Bezugsjahr.
+    select_orders( ).
+    IF gt_ord IS INITIAL.
+      MESSAGE 'Keine passenden Wartungsplanauftraege gefunden' TYPE 'S'.
+      RETURN.
+    ENDIF.
+
+    " Fuer die selektierten Auftraege werden die Gesamtwerte ueber alle
+    " Geschaeftsjahre gelesen. P_GJAHR steuert nur die Auftragsauswahl.
+    read_costs( ).
+
+    IF gt_sum IS INITIAL AND p_alle = abap_false.
+      MESSAGE 'Keine Kosten fuer die selektierten Auftraege gefunden' TYPE 'S'.
+      RETURN.
+    ENDIF.
+
+    build_output( ).
+    IF gt_out IS INITIAL.
+      MESSAGE 'Keine Daten zur Anzeige' TYPE 'S'.
+      RETURN.
+    ENDIF.
+
+    display( ).
+  ENDMETHOD.
+  METHOD check_authority.
+    " TODO: Berechtigungsprüfung nach eurem Berechtigungskonzept ergänzen
+    " (z. B. Instandhaltungsplanungswerk bzw. Kostenrechnungskreis).
+    " Objekt und Felder vorab in SU21 prüfen.
+    rv_ok = abap_true.
+  ENDMETHOD.
+
+  METHOD select_orders.
+    DATA: lv_low  TYPE sy-datum,
+          lv_high TYPE sy-datum.
+    FIELD-SYMBOLS <o> TYPE ty_ord.
+
+    IF s_aufnr[] IS NOT INITIAL.
+      " Explizite Auftragsliste: Geschaeftsjahr und Auftragsdatum sind egal.
+      " Es werden nur Wartungsplanauftraege beruecksichtigt.
+      SELECT a~aufnr a~auart a~ktext a~objnr a~werks a~kostv a~idat2
+             f~warpl f~wapos f~ingpr l~tplnr
+             k~gstrp k~gltrp
+        INTO CORRESPONDING FIELDS OF TABLE gt_ord
+        FROM aufk AS a
+        INNER JOIN afih AS f ON f~aufnr = a~aufnr
+        INNER JOIN afko AS k ON k~aufnr = a~aufnr
+        LEFT OUTER JOIN iloa AS l ON l~iloan = f~iloan
+        WHERE a~aufnr IN s_aufnr
+          AND a~autyp = '30'
+          AND f~warpl <> ' '
+          AND a~werks IN s_werks
+          AND a~auart IN s_auart
+          AND a~kostv IN s_kostv
+          AND a~loekz IN gr_loekz
+          AND f~warpl IN s_warpl
+          AND f~wapos IN s_wapos
+          AND f~ingpr IN s_ingpr.
+
+      " Datum nur informativ fuellen, nicht zur Selektion verwenden.
+      LOOP AT gt_ord ASSIGNING <o>.
+        IF <o>-idat2 IS NOT INITIAL.
+          <o>-bezdt = <o>-idat2.
+          <o>-datart = 'Abschluss'.
+        ELSEIF <o>-gstrp IS NOT INITIAL.
+          <o>-bezdt = <o>-gstrp.
+          <o>-datart = 'Eckstart'.
+        ELSE.
+          <o>-bezdt = <o>-gltrp.
+          <o>-datart = 'Eckende'.
+        ENDIF.
+      ENDLOOP.
+
+    ELSE.
+      " Keine Auftragsliste: Auswahl wie IW38 ueber das Bezugsjahr.
+      CONCATENATE p_gjahr '0101' INTO lv_low.
+      CONCATENATE p_gjahr '1231' INTO lv_high.
+
+      SELECT a~aufnr a~auart a~ktext a~objnr a~werks a~kostv a~idat2
+             f~warpl f~wapos f~ingpr l~tplnr
+             k~gstrp k~gltrp
+        INTO CORRESPONDING FIELDS OF TABLE gt_ord
+        FROM aufk AS a
+        INNER JOIN afih AS f ON f~aufnr = a~aufnr
+        INNER JOIN afko AS k ON k~aufnr = a~aufnr
+        LEFT OUTER JOIN iloa AS l ON l~iloan = f~iloan
+        WHERE a~autyp = '30'
+          AND f~warpl <> ' '
+          AND a~werks IN s_werks
+          AND a~auart IN s_auart
+          AND a~kostv IN s_kostv
+          AND a~loekz IN gr_loekz
+          AND f~warpl IN s_warpl
+          AND f~wapos IN s_wapos
+          AND f~ingpr IN s_ingpr
+          AND ( a~idat2 BETWEEN lv_low AND lv_high
+             OR k~gstrp BETWEEN lv_low AND lv_high
+             OR k~gltrp BETWEEN lv_low AND lv_high ).
+
+      " Exakte Prioritaet des relevanten Datums:
+      " Abschlussdatum, sonst Eckstart, sonst Eckende.
+      LOOP AT gt_ord ASSIGNING <o>.
+        IF <o>-idat2 IS NOT INITIAL.
+          <o>-bezdt = <o>-idat2.
+          <o>-datart = 'Abschluss'.
+        ELSEIF <o>-gstrp IS NOT INITIAL.
+          <o>-bezdt = <o>-gstrp.
+          <o>-datart = 'Eckstart'.
+        ELSE.
+          <o>-bezdt = <o>-gltrp.
+          <o>-datart = 'Eckende'.
+        ENDIF.
+
+        IF <o>-bezdt < lv_low OR <o>-bezdt > lv_high.
+          DELETE gt_ord.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+
+    SORT gt_ord BY aufnr.
+    DELETE ADJACENT DUPLICATES FROM gt_ord COMPARING aufnr.
+    SORT gt_ord BY warpl wapos aufnr.
+  ENDMETHOD.
+  METHOD read_costs.
+    DATA: lt_cosp TYPE STANDARD TABLE OF ty_cost,
+          lt_coss TYPE STANDARD TABLE OF ty_cost.
+
+    CHECK gt_ord IS NOT INITIAL.
+
+    " IW38-nahe Gesamtwerte des Auftrags:
+    " bewusst KEIN Filter auf GJAHR. P_GJAHR ist nur das Selektionsjahr
+    " fuer die Auftragsmenge, nicht das Kostenjahr.
+    " Plan: Wertetyp 01, gewaehlte Version.
+    " Ist: Wertetyp 04, Version 000.
+    SELECT objnr wrttp kstar vrgng
+           wkg001 wkg002 wkg003 wkg004 wkg005 wkg006
+           wkg007 wkg008 wkg009 wkg010 wkg011 wkg012
+           wkg013 wkg014 wkg015 wkg016
+      INTO CORRESPONDING FIELDS OF TABLE lt_cosp
+      FROM cosp
+      FOR ALL ENTRIES IN gt_ord
+      WHERE objnr = gt_ord-objnr
+        AND lednr = '00'
+        AND ( ( wrttp = '01' AND versn = p_versn )
+           OR ( wrttp = '04' AND versn = '000' ) ).
+
+    SELECT objnr wrttp kstar vrgng
+           wkg001 wkg002 wkg003 wkg004 wkg005 wkg006
+           wkg007 wkg008 wkg009 wkg010 wkg011 wkg012
+           wkg013 wkg014 wkg015 wkg016
+      INTO CORRESPONDING FIELDS OF TABLE lt_coss
+      FROM coss
+      FOR ALL ENTRIES IN gt_ord
+      WHERE objnr = gt_ord-objnr
+        AND lednr = '00'
+        AND ( ( wrttp = '01' AND versn = p_versn )
+           OR ( wrttp = '04' AND versn = '000' ) ).
+
+    add_costs( lt_cosp ).
+    add_costs( lt_coss ).
+  ENDMETHOD.
+  METHOD add_costs.
+    FIELD-SYMBOLS: <c>     TYPE any,
+                   <objnr> TYPE any,
+                   <wrttp> TYPE any,
+                   <kstar> TYPE any,
+                   <vrgng> TYPE any,
+                   <w>     TYPE any,
+                   <s>     TYPE ty_sum.
+    DATA: lv_sum TYPE ty_wert,
+          lv_idx TYPE n LENGTH 3,
+          lv_fn  TYPE c LENGTH 10,
+          ls_new TYPE ty_sum.
+
+    LOOP AT it_cost ASSIGNING <c>.
+      ASSIGN COMPONENT 'OBJNR' OF STRUCTURE <c> TO <objnr>.
+      ASSIGN COMPONENT 'WRTTP' OF STRUCTURE <c> TO <wrttp>.
+      ASSIGN COMPONENT 'KSTAR' OF STRUCTURE <c> TO <kstar>.
+      ASSIGN COMPONENT 'VRGNG' OF STRUCTURE <c> TO <vrgng>.
+
+      " Ist: ausgeschlossene Geschäftsvorgänge (z. B. Abrechnung KOAO) überspringen
+      IF <wrttp> = '04' AND s_vexcl[] IS NOT INITIAL AND <vrgng> IN s_vexcl.
+        CONTINUE.
+      ENDIF.
+
+      " Perioden 1-16 aufsummieren (Kostenrechnungskreiswährung)
+      CLEAR lv_sum.
+      DO 16 TIMES.
+        lv_idx = sy-index.
+        CONCATENATE 'WKG' lv_idx INTO lv_fn.
+        ASSIGN COMPONENT lv_fn OF STRUCTURE <c> TO <w>.
+        IF sy-subrc = 0.
+          lv_sum = lv_sum + <w>.
+        ENDIF.
+      ENDDO.
+
+      READ TABLE gt_sum ASSIGNING <s>
+           WITH TABLE KEY objnr = <objnr> kstar = <kstar>.
+      IF sy-subrc <> 0.
+        CLEAR ls_new.
+        ls_new-objnr = <objnr>.
+        ls_new-kstar = <kstar>.
+        INSERT ls_new INTO TABLE gt_sum ASSIGNING <s>.
+      ENDIF.
+
+      CASE <wrttp>.
+        WHEN '01'.
+          <s>-plan = <s>-plan + lv_sum.
+        WHEN '04'.
+          <s>-ist = <s>-ist + lv_sum.
+      ENDCASE.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD build_output.
+    FIELD-SYMBOLS: <o> TYPE ty_ord,
+                   <s> TYPE ty_sum.
+    DATA: ls_out TYPE ty_out,
+          ls_row TYPE ty_out,
+          lv_pg  TYPE ty_wert,
+          lv_ig  TYPE ty_wert,
+          lv_pi  TYPE ty_wert,
+          lv_ii  TYPE ty_wert.
+
+    LOOP AT gt_ord ASSIGNING <o>.
+      CLEAR: lv_pg, lv_ig, lv_pi, lv_ii.
+
+      LOOP AT gt_sum ASSIGNING <s> WHERE objnr = <o>-objnr.
+        lv_pg = lv_pg + <s>-plan.
+        lv_ig = lv_ig + <s>-ist.
+        IF <s>-kstar IN s_kint.
+          lv_pi = lv_pi + <s>-plan.
+          lv_ii = lv_ii + <s>-ist.
+        ENDIF.
+      ENDLOOP.
+
+      IF p_alle = abap_false AND lv_pg = 0 AND lv_ig = 0.
+        CONTINUE.
+      ENDIF.
+      IF p_nopl = abap_true AND lv_pg = 0.
+        CONTINUE.
+      ENDIF.
+
+      CLEAR ls_out.
+      ls_out-warpl = <o>-warpl.
+      ls_out-wapos = <o>-wapos.
+      ls_out-aufnr = <o>-aufnr.
+      ls_out-auart = <o>-auart.
+      ls_out-ktext = <o>-ktext.
+      ls_out-tplnr = <o>-tplnr.
+      ls_out-kostv = <o>-kostv.
+
+      IF p_kart = abap_true.
+        " eine Zeile je Auftrag und interner Kostenart
+        LOOP AT gt_sum ASSIGNING <s> WHERE objnr = <o>-objnr.
+          CHECK <s>-kstar IN s_kint.
+          ls_row            = ls_out.
+          ls_row-kstar      = <s>-kstar.
+          ls_row-plan_int   = <s>-plan.
+          ls_row-ist_int    = <s>-ist.
+          ls_row-abw        = <s>-ist - <s>-plan.
+          add_row( ls_row ).
+        ENDLOOP.
+      ELSE.
+        ls_out-anz       = 1.
+        ls_out-plan_int  = lv_pi.
+        ls_out-ist_int   = lv_ii.
+        ls_out-abw       = lv_ii - lv_pi.
+        ls_out-plan_ges  = lv_pg.
+        ls_out-ist_ges   = lv_ig.
+        ls_out-rest_plan = lv_pg - lv_pi.
+        ls_out-rest_ist  = lv_ig - lv_ii.
+        add_row( ls_out ).
+      ENDIF.
+    ENDLOOP.
+
+    " Prozent und Kennzeichen nach der Verdichtung bestimmen
+    FIELD-SYMBOLS <r> TYPE ty_out.
+    LOOP AT gt_out ASSIGNING <r>.
+      IF <r>-plan_int <> 0.
+        <r>-abw_proz = <r>-abw / <r>-plan_int * 100.
+      ENDIF.
+
+      IF p_kart = abap_false AND p_verd = abap_false.
+        IF <r>-plan_ges = 0 AND <r>-ist_ges = 0.
+          <r>-kennz = 'keine Kosten'.
+        ELSEIF <r>-plan_ges = 0.
+          <r>-kennz = 'Plan = 0'.
+        ELSEIF <r>-plan_int = 0.
+          <r>-kennz = 'Plan nur andere KArt'.
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+
+    SORT gt_out BY warpl wapos aufnr kstar.
+
+    DATA: lv_o TYPE i, lv_s TYPE i.
+    lv_o = lines( gt_ord ).
+    lv_s = lines( gt_sum ).
+    MESSAGE s398(00) WITH 'Aufträge:' lv_o 'Kostensätze:' lv_s.
+  ENDMETHOD.
+
+  METHOD add_row.
+    DATA ls_out TYPE ty_out.
+    ls_out = is_out.
+
+    IF p_verd = abap_true.
+      " auf Wartungsplan verdichten
+      CLEAR: ls_out-wapos, ls_out-aufnr, ls_out-auart, ls_out-ktext,
+             ls_out-tplnr, ls_out-kostv, ls_out-bezdt, ls_out-datart.
+      COLLECT ls_out INTO gt_out.
+    ELSE.
+      APPEND ls_out TO gt_out.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD display.
+    DATA: lo_cols  TYPE REF TO cl_salv_columns_table,
+          lo_sorts TYPE REF TO cl_salv_sorts,
+          lo_aggr  TYPE REF TO cl_salv_aggregations,
+          lo_layo  TYPE REF TO cl_salv_layout,
+          lo_evt   TYPE REF TO cl_salv_events_table,
+          ls_key   TYPE salv_s_layout_key.
+
+    TRY.
+        cl_salv_table=>factory(
+          IMPORTING r_salv_table = go_alv
+          CHANGING  t_table      = gt_out ).
+
+        go_alv->get_functions( )->set_all( abap_true ).
+        go_alv->get_display_settings( )->set_striped_pattern( abap_true ).
+        go_alv->get_display_settings( )->set_list_header(
+          'Wartungsplanauftraege mit Gesamtauftragskosten' ).
+
+        ls_key-report = sy-repid.
+        lo_layo = go_alv->get_layout( ).
+        lo_layo->set_key( ls_key ).
+        lo_layo->set_save_restriction( if_salv_c_layout=>restrict_none ).
+
+        lo_cols = go_alv->get_columns( ).
+        lo_cols->set_optimize( abap_true ).
+
+        set_text( iv_col = 'WARPL'     iv_txt = 'Wartungsplan' ).
+        set_text( iv_col = 'WAPOS'     iv_txt = 'Wartungspos.' ).
+        set_text( iv_col = 'AUFNR'     iv_txt = 'Auftrag' ).
+        set_text( iv_col = 'BEZDT'     iv_txt = 'IW38-Bezugsdatum' ).
+        set_text( iv_col = 'DATART'    iv_txt = 'Datumsart' ).
+        set_text( iv_col = 'KSTAR'     iv_txt = 'Kostenart' ).
+        set_text( iv_col = 'ANZ'       iv_txt = 'Anz. Aufträge' ).
+        set_text( iv_col = 'PLAN_INT'  iv_txt = 'Plan intern' ).
+        set_text( iv_col = 'IST_INT'   iv_txt = 'Ist intern' ).
+        set_text( iv_col = 'ABW'       iv_txt = 'Abweichung' ).
+        set_text( iv_col = 'ABW_PROZ'  iv_txt = 'Abweichung %' ).
+        set_text( iv_col = 'PLAN_GES'  iv_txt = 'Plan gesamt' ).
+        set_text( iv_col = 'IST_GES'   iv_txt = 'Ist gesamt' ).
+        set_text( iv_col = 'REST_PLAN' iv_txt = 'Plan ohne int. Kosten' ).
+        set_text( iv_col = 'REST_IST'  iv_txt = 'Ist ohne int´. Kosten' ).
+        set_text( iv_col = 'KENNZ'     iv_txt = 'Kennzeichen' ).
+
+        " Sortierung mit Zwischensumme je Wartungsplan
+        lo_sorts = go_alv->get_sorts( ).
+        lo_sorts->add_sort( columnname = 'WARPL' subtotal = abap_true ).
+
+        " Summen
+        lo_aggr = go_alv->get_aggregations( ).
+        lo_aggr->add_aggregation( columnname = 'ANZ' ).
+        lo_aggr->add_aggregation( columnname = 'PLAN_INT' ).
+        lo_aggr->add_aggregation( columnname = 'IST_INT' ).
+        lo_aggr->add_aggregation( columnname = 'ABW' ).
+        lo_aggr->add_aggregation( columnname = 'PLAN_GES' ).
+        lo_aggr->add_aggregation( columnname = 'IST_GES' ).
+        lo_aggr->add_aggregation( columnname = 'REST_PLAN' ).
+        lo_aggr->add_aggregation( columnname = 'REST_IST' ).
+
+        " Doppelklick -> IW33
+        lo_evt = go_alv->get_event( ).
+        SET HANDLER lcl_report=>on_double_click FOR lo_evt.
+
+        go_alv->display( ).
+
+      CATCH cx_salv_msg cx_salv_not_found cx_salv_data_error cx_salv_existing.
+        MESSAGE 'Fehler beim Aufbau der ALV-Liste' TYPE 'E'.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD set_text.
+    DATA: lo_col TYPE REF TO cl_salv_column,
+          lv_l   TYPE scrtext_l,
+          lv_m   TYPE scrtext_m,
+          lv_s   TYPE scrtext_s.
+
+    lo_col = go_alv->get_columns( )->get_column( iv_col ).
+    lv_l = iv_txt.
+    lv_m = iv_txt.
+    lv_s = iv_txt.
+    lo_col->set_long_text( lv_l ).
+    lo_col->set_medium_text( lv_m ).
+    lo_col->set_short_text( lv_s ).
+  ENDMETHOD.
+
+  METHOD on_double_click.
+    DATA ls_out TYPE ty_out.
+    READ TABLE gt_out INTO ls_out INDEX row.
+    IF sy-subrc = 0 AND ls_out-aufnr IS NOT INITIAL.
+      SET PARAMETER ID 'ANR' FIELD ls_out-aufnr.
+      CALL TRANSACTION 'IW33' AND SKIP FIRST SCREEN.
+    ENDIF.
+  ENDMETHOD.
+
+ENDCLASS.
+
+*----------------------------------------------------------------------*
+* Vorbelegung
+*----------------------------------------------------------------------*
+INITIALIZATION.
+  p_gjahr = sy-datum(4).
+
+  " Ist ohne Abrechnungsbuchungen (KOAO), damit das Ist vor der Abrechnung erscheint
+  s_vexcl-sign   = 'I'.
+  s_vexcl-option = 'EQ'.
+  s_vexcl-low    = 'KOAO'.
+  APPEND s_vexcl.
+
+  PERFORM add_kstar USING '0000067500'.
+  PERFORM add_kstar USING '0000067510'.
+  PERFORM add_kstar USING '0000067515'.
+  PERFORM add_kstar USING '0000067525'.
+  PERFORM add_kstar USING '0000067530'.
+  PERFORM add_kstar USING '0000067590'.
+  PERFORM add_kstar USING '0000068700'.
+  PERFORM add_kstar USING '0000068710'.
+  PERFORM add_kstar USING '0000068711'.
+  PERFORM add_kstar USING '0000068720'.
+  PERFORM add_kstar USING '0000068721'.
+  PERFORM add_kstar USING '0000068730'.
+  PERFORM add_kstar USING '0000068740'.
+  PERFORM add_kstar USING '0000068790'.
+
+START-OF-SELECTION.
+  lcl_report=>run( ).
+
+*----------------------------------------------------------------------*
+FORM add_kstar USING iv_kstar TYPE cosp-kstar.
+  s_kint-sign   = 'I'.
+  s_kint-option = 'EQ'.
+  s_kint-low    = iv_kstar.
+  APPEND s_kint.
+ENDFORM.
+
+*----------------------------------------------------------------------*
+* Textelemente (SE38 -> Springen -> Textelemente)
+*   Selektionstexte: S_WERKS Werk | S_AUART Auftragsart | S_KOSTV Kostenstelle
+*     S_AUFNR Auftrag | S_WARPL Wartungsplan | S_WAPOS Wartungsposition
+*     S_INGPR Planergruppe | P_GJAHR Selektionsjahr (optional bei Auftragsliste) | P_VERSN Plan-Version | S_VEXCL Ist: Vorgänge ausschließen
+*     S_KINT Interne Kostenarten | P_NOPL Nur Aufträge mit Plan <> 0
+*     P_NOLOE Gelöschte Aufträge ausschließen | P_VERD Auf Wartungsplan verdichten
+*     P_KART Aufschlüsselung je Kostenart | P_ALLE Auch Aufträge ohne Plan-/Ist-Kosten
+*   Textsymbole: B01 Auftragsselektion | B02 Kosten | B03 Optionen
+*----------------------------------------------------------------------*
