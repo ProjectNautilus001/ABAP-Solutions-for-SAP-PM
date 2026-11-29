@@ -1,0 +1,425 @@
+*&---------------------------------------------------------------------*
+*& Report  Y_PM_WARTUNGSPLAN_BUDGET
+*&---------------------------------------------------------------------*
+*& Wartungsbedarf bereits erzeugter Wartungsplan-Auftraege im aktuellen
+*& Geschaeftsjahr.
+*&
+*& Fachliche Definition:
+*& - Betrachtet werden ausschliesslich Auftraege, die im ausgewaehlten
+*&   Geschaeftsjahr angelegt wurden und ueber AFIH-WARPL einem
+*&   Wartungsplan zugeordnet sind.
+*& - Zukuenftige Wartungsplantermine ohne erzeugten Auftrag werden nicht
+*&   prognostiziert und nicht beruecksichtigt.
+*& - Plankosten: COSP/COSS, WRTTP = '01', Version = '000'.
+*& - Istkosten:  COSP/COSS, WRTTP = '04', Version = '000'.
+*& - Eigenkosten werden ueber die Auswahl der zugelassenen IH-Kostenarten
+*&   ausgeschlossen. Es werden nur die in S_KSTAR enthaltenen Kostenarten
+*&   ausgewertet.
+*& - Offener Wartungsbedarf = Plankosten - Istkosten.
+*&   Ein negativer Wert zeigt eine Planueberschreitung.
+*&
+*& Hinweis:
+*& Die fachliche Eignung der 14 voreingestellten Kostenarten als
+*& vollstaendiger Ausschluss aller Eigenkosten ist im System zu pruefen.
+*&---------------------------------------------------------------------*
+REPORT y_pm_wartungsplan_budget.
+
+TYPES: ty_amt TYPE p LENGTH 15 DECIMALS 2.
+
+TYPES: BEGIN OF ty_out,
+         kstar      TYPE kstar,
+         ktext      TYPE ktext,
+         plankost   TYPE ty_amt,
+         istkost    TYPE ty_amt,
+         restbedarf TYPE ty_amt,
+         anz_auftr  TYPE i,
+       END OF ty_out,
+       ty_t_out TYPE STANDARD TABLE OF ty_out WITH DEFAULT KEY.
+
+TYPES: ty_r_kostl TYPE RANGE OF kostl,
+       ty_r_kstar TYPE RANGE OF kstar,
+       ty_r_auart TYPE RANGE OF auart.
+
+DATA: gv_kostl TYPE kostl,
+      gv_kstar TYPE kstar,
+      gv_auart TYPE auart.
+
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-b01.
+PARAMETERS: p_kokrs TYPE kokrs OBLIGATORY MEMORY ID cac DEFAULT '12',
+            p_gjahr TYPE gjahr OBLIGATORY.
+SELECT-OPTIONS: s_kostl FOR gv_kostl,
+                s_kstar FOR gv_kstar,
+                s_auart FOR gv_auart.
+SELECTION-SCREEN END OF BLOCK b1.
+
+INITIALIZATION.
+  p_gjahr = sy-datum(4).
+
+  " Dieselben IH-Kostenarten wie in Y_PM_KOSTENVERFOLGUNG.
+  " Diese Liste bildet gleichzeitig den fachlichen Ausschluss der
+  " internen Eigenkosten ab.
+  s_kstar[] = VALUE #( sign = 'I' option = 'EQ'
+    ( low = '0000067500' ) ( low = '0000067510' ) ( low = '0000067515' )
+    ( low = '0000067525' ) ( low = '0000067530' ) ( low = '0000067590' )
+    ( low = '0000068700' ) ( low = '0000068710' ) ( low = '0000068711' )
+    ( low = '0000068720' ) ( low = '0000068721' ) ( low = '0000068730' )
+    ( low = '0000068740' ) ( low = '0000068790' ) ).
+
+*----------------------------------------------------------------------*
+* Datenbeschaffung
+*----------------------------------------------------------------------*
+CLASS lcl_data DEFINITION FINAL.
+  PUBLIC SECTION.
+    CLASS-METHODS run
+      IMPORTING iv_kokrs     TYPE kokrs
+                iv_gjahr     TYPE gjahr
+                it_kostl     TYPE ty_r_kostl
+                it_kstar     TYPE ty_r_kstar
+                it_auart     TYPE ty_r_auart
+      EXPORTING et_out       TYPE ty_t_out
+                ev_anz_auftr TYPE i.
+ENDCLASS.
+
+CLASS lcl_data IMPLEMENTATION.
+
+  METHOD run.
+    CONSTANTS: c_wrttp_plan TYPE wrttp VALUE '01',
+               c_wrttp_ist  TYPE wrttp VALUE '04',
+               c_versn      TYPE versn VALUE '000'.
+
+    TYPES: BEGIN OF ty_auf,
+             aufnr TYPE aufnr,
+             objnr TYPE j_objnr,
+           END OF ty_auf,
+
+           BEGIN OF ty_aufk,
+             aufnr TYPE aufk-aufnr,
+             objnr TYPE aufk-objnr,
+           END OF ty_aufk,
+
+           BEGIN OF ty_afih,
+             aufnr TYPE afih-aufnr,
+             warpl TYPE afih-warpl,
+           END OF ty_afih,
+
+           BEGIN OF ty_cost,
+             objnr  TYPE cosp-objnr,
+             kstar  TYPE cosp-kstar,
+             wrttp  TYPE cosp-wrttp,
+             wkg001 TYPE cosp-wkg001,
+             wkg002 TYPE cosp-wkg002,
+             wkg003 TYPE cosp-wkg003,
+             wkg004 TYPE cosp-wkg004,
+             wkg005 TYPE cosp-wkg005,
+             wkg006 TYPE cosp-wkg006,
+             wkg007 TYPE cosp-wkg007,
+             wkg008 TYPE cosp-wkg008,
+             wkg009 TYPE cosp-wkg009,
+             wkg010 TYPE cosp-wkg010,
+             wkg011 TYPE cosp-wkg011,
+             wkg012 TYPE cosp-wkg012,
+           END OF ty_cost,
+
+           BEGIN OF ty_csku,
+             kstar TYPE csku-kstar,
+             ktext TYPE csku-ktext,
+           END OF ty_csku,
+
+           BEGIN OF ty_objkstar,
+             objnr TYPE j_objnr,
+             kstar TYPE kstar,
+           END OF ty_objkstar,
+
+           BEGIN OF ty_objnr,
+             objnr TYPE j_objnr,
+           END OF ty_objnr.
+
+    DATA: lt_afih     TYPE HASHED TABLE OF ty_afih
+                           WITH UNIQUE KEY aufnr,
+          lt_aufk     TYPE STANDARD TABLE OF ty_aufk,
+          lt_auf      TYPE STANDARD TABLE OF ty_auf,
+          lt_cosp     TYPE STANDARD TABLE OF ty_cost,
+          lt_coss     TYPE STANDARD TABLE OF ty_cost,
+          lt_csku     TYPE STANDARD TABLE OF ty_csku,
+          lt_objkstar TYPE HASHED TABLE OF ty_objkstar
+                           WITH UNIQUE KEY objnr kstar,
+          lt_objnr    TYPE HASHED TABLE OF ty_objnr
+                           WITH UNIQUE KEY objnr,
+          lv_ktopl    TYPE ktopl,
+          lv_von      TYPE dats,
+          lv_bis      TYPE dats,
+          lv_betrag   TYPE ty_amt.
+
+    FIELD-SYMBOLS: <ls_aufk> TYPE ty_aufk,
+                   <ls_cost> TYPE ty_cost,
+                   <ls_out>  TYPE ty_out,
+                   <lv_val>  TYPE any.
+
+    CLEAR: et_out, ev_anz_auftr.
+
+    lv_von = |{ iv_gjahr }0101|.
+    lv_bis = |{ iv_gjahr }1231|.
+
+    " Im ausgewaehlten Geschaeftsjahr erzeugte Auftraege.
+    SELECT aufnr, objnr
+      FROM aufk
+      INTO TABLE @lt_aufk
+      WHERE kokrs = @iv_kokrs
+        AND kostv IN @it_kostl
+        AND auart IN @it_auart
+        AND erdat >= @lv_von
+        AND erdat <= @lv_bis.
+
+    IF lt_aufk IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    " Nur Auftraege mit Zuordnung zu einem Wartungsplan.
+    SELECT aufnr, warpl
+      FROM afih
+      INTO TABLE @lt_afih
+      FOR ALL ENTRIES IN @lt_aufk
+      WHERE aufnr = @lt_aufk-aufnr
+        AND warpl <> @space.
+
+    IF lt_afih IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    LOOP AT lt_aufk ASSIGNING <ls_aufk>.
+      READ TABLE lt_afih TRANSPORTING NO FIELDS
+        WITH TABLE KEY aufnr = <ls_aufk>-aufnr.
+      CHECK sy-subrc = 0.
+
+      APPEND VALUE #( aufnr = <ls_aufk>-aufnr
+                      objnr = <ls_aufk>-objnr ) TO lt_auf.
+    ENDLOOP.
+
+    IF lt_auf IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    " Plan- und Istwerte gemeinsam lesen. Die Auswertung erfolgt spaeter
+    " anhand WRTTP getrennt.
+    SELECT objnr, kstar, wrttp,
+           wkg001, wkg002, wkg003, wkg004, wkg005, wkg006,
+           wkg007, wkg008, wkg009, wkg010, wkg011, wkg012
+      FROM cosp
+      INTO TABLE @lt_cosp
+      FOR ALL ENTRIES IN @lt_auf
+      WHERE lednr = '00'
+        AND objnr = @lt_auf-objnr
+        AND gjahr = @iv_gjahr
+        AND wrttp IN (@c_wrttp_plan, @c_wrttp_ist)
+        AND versn = @c_versn
+        AND kstar IN @it_kstar.
+
+    SELECT objnr, kstar, wrttp,
+           wkg001, wkg002, wkg003, wkg004, wkg005, wkg006,
+           wkg007, wkg008, wkg009, wkg010, wkg011, wkg012
+      FROM coss
+      INTO TABLE @lt_coss
+      FOR ALL ENTRIES IN @lt_auf
+      WHERE lednr = '00'
+        AND objnr = @lt_auf-objnr
+        AND gjahr = @iv_gjahr
+        AND wrttp IN (@c_wrttp_plan, @c_wrttp_ist)
+        AND versn = @c_versn
+        AND kstar IN @it_kstar.
+
+    " COSP und COSS mit derselben Logik verdichten.
+    LOOP AT lt_cosp ASSIGNING <ls_cost>.
+      CLEAR lv_betrag.
+
+      DO 12 TIMES.
+        ASSIGN COMPONENT |WKG{ sy-index WIDTH = 3 ALIGN = RIGHT PAD = '0' }|
+          OF STRUCTURE <ls_cost> TO <lv_val>.
+        IF sy-subrc = 0.
+          lv_betrag = lv_betrag + <lv_val>.
+        ENDIF.
+      ENDDO.
+
+      READ TABLE et_out ASSIGNING <ls_out>
+        WITH KEY kstar = <ls_cost>-kstar.
+      IF sy-subrc <> 0.
+        APPEND VALUE #( kstar = <ls_cost>-kstar )
+          TO et_out ASSIGNING <ls_out>.
+      ENDIF.
+
+      CASE <ls_cost>-wrttp.
+        WHEN c_wrttp_plan.
+          <ls_out>-plankost = <ls_out>-plankost + lv_betrag.
+        WHEN c_wrttp_ist.
+          <ls_out>-istkost = <ls_out>-istkost + lv_betrag.
+      ENDCASE.
+
+      INSERT VALUE #( objnr = <ls_cost>-objnr
+                      kstar = <ls_cost>-kstar )
+        INTO TABLE lt_objkstar.
+      INSERT VALUE #( objnr = <ls_cost>-objnr ) INTO TABLE lt_objnr.
+    ENDLOOP.
+
+    LOOP AT lt_coss ASSIGNING <ls_cost>.
+      CLEAR lv_betrag.
+
+      DO 12 TIMES.
+        ASSIGN COMPONENT |WKG{ sy-index WIDTH = 3 ALIGN = RIGHT PAD = '0' }|
+          OF STRUCTURE <ls_cost> TO <lv_val>.
+        IF sy-subrc = 0.
+          lv_betrag = lv_betrag + <lv_val>.
+        ENDIF.
+      ENDDO.
+
+      READ TABLE et_out ASSIGNING <ls_out>
+        WITH KEY kstar = <ls_cost>-kstar.
+      IF sy-subrc <> 0.
+        APPEND VALUE #( kstar = <ls_cost>-kstar )
+          TO et_out ASSIGNING <ls_out>.
+      ENDIF.
+
+      CASE <ls_cost>-wrttp.
+        WHEN c_wrttp_plan.
+          <ls_out>-plankost = <ls_out>-plankost + lv_betrag.
+        WHEN c_wrttp_ist.
+          <ls_out>-istkost = <ls_out>-istkost + lv_betrag.
+      ENDCASE.
+
+      INSERT VALUE #( objnr = <ls_cost>-objnr
+                      kstar = <ls_cost>-kstar )
+        INTO TABLE lt_objkstar.
+      INSERT VALUE #( objnr = <ls_cost>-objnr ) INTO TABLE lt_objnr.
+    ENDLOOP.
+
+    " Nur Auftraege zaehlen, die auf der jeweiligen Kostenart mindestens
+    " einen Plan- oder Istwert in COSP/COSS besitzen.
+    LOOP AT et_out ASSIGNING <ls_out>.
+      <ls_out>-restbedarf = <ls_out>-plankost - <ls_out>-istkost.
+      CLEAR <ls_out>-anz_auftr.
+
+      LOOP AT lt_objkstar TRANSPORTING NO FIELDS
+        WHERE kstar = <ls_out>-kstar.
+        <ls_out>-anz_auftr = <ls_out>-anz_auftr + 1.
+      ENDLOOP.
+    ENDLOOP.
+
+    ev_anz_auftr = lines( lt_objnr ).
+
+    IF et_out IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    " Kostenartentexte lesen.
+    SELECT SINGLE ktopl
+      FROM tka01
+      INTO @lv_ktopl
+      WHERE kokrs = @iv_kokrs.
+
+    IF sy-subrc = 0.
+      SELECT kstar, ktext
+        FROM csku
+        INTO TABLE @lt_csku
+        WHERE spras = @sy-langu
+          AND ktopl = @lv_ktopl
+          AND kstar IN @it_kstar.
+
+      SORT lt_csku BY kstar.
+
+      LOOP AT et_out ASSIGNING <ls_out>.
+        READ TABLE lt_csku INTO DATA(ls_csku)
+          WITH KEY kstar = <ls_out>-kstar BINARY SEARCH.
+        IF sy-subrc = 0.
+          <ls_out>-ktext = ls_csku-ktext.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+
+    SORT et_out BY kstar.
+  ENDMETHOD.
+
+ENDCLASS.
+
+*----------------------------------------------------------------------*
+* Ablauf
+*----------------------------------------------------------------------*
+START-OF-SELECTION.
+  DATA gv_anz_auftr TYPE i.
+
+  lcl_data=>run(
+    EXPORTING
+      iv_kokrs = p_kokrs
+      iv_gjahr = p_gjahr
+      it_kostl = s_kostl[]
+      it_kstar = s_kstar[]
+      it_auart = s_auart[]
+    IMPORTING
+      et_out       = DATA(gt_out)
+      ev_anz_auftr = gv_anz_auftr ).
+
+  IF gt_out IS INITIAL.
+    MESSAGE |Keine auswertbaren Wartungsplan-Aufträge im Geschäftsjahr { p_gjahr } gefunden|
+      TYPE 'S' DISPLAY LIKE 'W'.
+    RETURN.
+  ENDIF.
+
+  " Summenzeile. Die Auftragsanzahl wird nicht je Kostenart addiert,
+  " weil ein Auftrag auf mehreren Kostenarten vorkommen kann.
+  DATA(ls_sum) = VALUE ty_out(
+    ktext     = 'Gesamt Wartungsplan-Aufträge'
+    anz_auftr = gv_anz_auftr ).
+
+  LOOP AT gt_out INTO DATA(ls_row).
+    ls_sum-plankost   = ls_sum-plankost + ls_row-plankost.
+    ls_sum-istkost    = ls_sum-istkost + ls_row-istkost.
+  ENDLOOP.
+
+  ls_sum-restbedarf = ls_sum-plankost - ls_sum-istkost.
+  APPEND ls_sum TO gt_out.
+
+  TRY.
+      cl_salv_table=>factory(
+        IMPORTING
+          r_salv_table = DATA(lo_alv)
+        CHANGING
+          t_table      = gt_out ).
+
+      lo_alv->get_functions( )->set_all( abap_true ).
+      lo_alv->get_display_settings( )->set_striped_pattern( abap_true ).
+      lo_alv->get_display_settings( )->set_list_header(
+        |Wartungsbedarf { p_gjahr } - erzeugte Wartungsplan-Aufträge ohne Eigenkosten | ).
+
+      DATA(lo_cols) = lo_alv->get_columns( ).
+      lo_cols->set_optimize( abap_true ).
+
+      lo_cols->get_column( 'KSTAR' )->set_short_text( 'KoArt' ).
+      lo_cols->get_column( 'KSTAR' )->set_medium_text( 'Kostenart' ).
+      lo_cols->get_column( 'KSTAR' )->set_long_text( 'Kostenart' ).
+
+      lo_cols->get_column( 'KTEXT' )->set_short_text( 'Bez.' ).
+      lo_cols->get_column( 'KTEXT' )->set_medium_text( 'Bezeichnung' ).
+      lo_cols->get_column( 'KTEXT' )->set_long_text( 'Kostenartenbezeichnung' ).
+
+      lo_cols->get_column( 'PLANKOST' )->set_short_text( 'Plan' ).
+      lo_cols->get_column( 'PLANKOST' )->set_medium_text( 'Plankosten' ).
+      lo_cols->get_column( 'PLANKOST' )->set_long_text(
+        'Plankosten ohne Eigenkosten' ).
+
+      lo_cols->get_column( 'ISTKOST' )->set_short_text( 'Ist' ).
+      lo_cols->get_column( 'ISTKOST' )->set_medium_text( 'Istkosten' ).
+      lo_cols->get_column( 'ISTKOST' )->set_long_text(
+        'Istkosten ohne Eigenkosten' ).
+
+      lo_cols->get_column( 'RESTBEDARF' )->set_short_text( 'Offen' ).
+      lo_cols->get_column( 'RESTBEDARF' )->set_medium_text( 'Offener Bedarf' ).
+      lo_cols->get_column( 'RESTBEDARF' )->set_long_text(
+        'Offener Wartungsbedarf Plan minus Ist' ).
+
+      lo_cols->get_column( 'ANZ_AUFTR' )->set_short_text( 'Auftr.' ).
+      lo_cols->get_column( 'ANZ_AUFTR' )->set_medium_text( 'Anzahl Aufträge' ).
+      lo_cols->get_column( 'ANZ_AUFTR' )->set_long_text(
+        'Anzahl Wartungsplan-Aufträge' ).
+
+      lo_alv->display( ).
+
+    CATCH cx_root INTO DATA(lx_root).
+      MESSAGE lx_root->get_text( ) TYPE 'S' DISPLAY LIKE 'E'.
+  ENDTRY.
