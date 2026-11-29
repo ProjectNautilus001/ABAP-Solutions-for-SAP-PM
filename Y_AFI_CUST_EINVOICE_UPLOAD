@@ -1,0 +1,527 @@
+*&---------------------------------------------------------------------*
+*& Report Y_AFI_CUST_EINVOICE_UPLOAD
+*&---------------------------------------------------------------------*
+*& Upload Excel -> /AFI/DBC_CU_ADD (E-Rechnungsversand, SD-Ebene)
+*& Version 10 - ABAP ab 7.40 SP05
+*&
+*& Excel-Spalten:
+*&   KUNNR | MAIL | VKORG (optional) | BUKRS (optional)
+*&
+*& Optional:
+*& - CHECK_MERGE_PDFS in /AFI/DBC_CU_ADD auf X setzen
+*& - Bestehende zentrale E-Mail-Adresse in ADR6 aktualisieren
+*&   Zuordnung: KNA1-ADRNR -> ADR6-ADDRNUMBER
+*&
+*& Hinweis ADR6:
+*& - Es wird nur ein bereits vorhandener organisationsbezogener ADR6-Satz
+*&   (PERSNUMBER initial) aktualisiert.
+*& - Bevorzugt wird der Standardsatz FLGDEFAULT = X.
+*& - Es wird kein neuer ADR6-Satz angelegt.
+*&---------------------------------------------------------------------*
+REPORT y_afi_cust_einvoice_upload.
+
+TYPES: BEGIN OF ty_in,
+         kunnr TYPE c LENGTH 10,
+         mail  TYPE c LENGTH 255,
+         vkorg TYPE c LENGTH 4,
+         bukrs TYPE c LENGTH 4,
+       END OF ty_in,
+       BEGIN OF ty_out,
+         zeile  TYPE i,
+         kunnr  TYPE kunnr,
+         vkorg  TYPE vkorg,
+         vtweg  TYPE vtweg,
+         spart  TYPE spart,
+         bukrs  TYPE bukrs,
+         mail   TYPE c LENGTH 255,
+         status TYPE c LENGTH 1,
+         msg    TYPE string,
+       END OF ty_out,
+       BEGIN OF ty_adr6_key,
+         addrnumber TYPE adr6-addrnumber,
+         persnumber TYPE adr6-persnumber,
+         date_from  TYPE adr6-date_from,
+         consnumber TYPE adr6-consnumber,
+         smtp_addr  TYPE adr6-smtp_addr,
+       END OF ty_adr6_key.
+
+DATA: gt_in         TYPE STANDARD TABLE OF ty_in,
+      gt_out        TYPE STANDARD TABLE OF ty_out,
+      gv_vko        TYPE vkorg,
+      ls_mail_dummy TYPE ty_out.
+
+PARAMETERS: p_file  TYPE string LOWER CASE OBLIGATORY,
+            p_fmt   TYPE c LENGTH 10 DEFAULT 'Z4' OBLIGATORY,
+            p_chn   TYPE c LENGTH 10 DEFAULT 'MA' OBLIGATORY,
+            p_test  AS CHECKBOX DEFAULT 'X',
+            p_ins   AS CHECKBOX DEFAULT space,
+            p_ovr   AS CHECKBOX DEFAULT space,
+            p_merge AS CHECKBOX DEFAULT space,
+            p_adr6  AS CHECKBOX DEFAULT space.
+
+SELECT-OPTIONS s_vkorg FOR gv_vko.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_file.
+  PERFORM f4_file.
+
+START-OF-SELECTION.
+  TRANSLATE: p_fmt TO UPPER CASE, p_chn TO UPPER CASE.
+  PERFORM load_file.
+  PERFORM check_rows.
+  IF p_test = space.
+    PERFORM save_rows.
+  ENDIF.
+  PERFORM show_log.
+
+*---------------------------------------------------------------------*
+FORM f4_file.
+  DATA: lt_files TYPE filetable,
+        ls_file  TYPE file_table,
+        lv_rc    TYPE i.
+
+  cl_gui_frontend_services=>file_open_dialog(
+    EXPORTING file_filter = 'Excel (*.xls;*.xlsx)|*.xls;*.xlsx'
+    CHANGING  file_table  = lt_files
+              rc          = lv_rc
+    EXCEPTIONS OTHERS     = 1 ).
+
+  READ TABLE lt_files INTO ls_file INDEX 1.
+  IF sy-subrc = 0.
+    p_file = ls_file-filename.
+  ENDIF.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+FORM load_file.
+  DATA: lt_raw  TYPE truxs_t_text_data,
+        lv_file TYPE rlgrap-filename,
+        ls_out  TYPE ty_out,
+        lv_line TYPE i.
+
+  lv_file = p_file.
+
+  CALL FUNCTION 'TEXT_CONVERT_XLS_TO_SAP'
+    EXPORTING
+      i_line_header        = 'X'
+      i_tab_raw_data       = lt_raw
+      i_filename           = lv_file
+    TABLES
+      i_tab_converted_data = gt_in
+    EXCEPTIONS
+      conversion_failed    = 1
+      OTHERS               = 2.
+
+  IF sy-subrc <> 0.
+    MESSAGE 'Excel-Datei konnte nicht gelesen werden' TYPE 'E'.
+  ENDIF.
+
+  LOOP AT gt_in INTO DATA(ls_in).
+    lv_line = sy-tabix + 1.
+
+    IF ls_in-kunnr IS INITIAL AND ls_in-mail IS INITIAL.
+      CONTINUE.
+    ENDIF.
+
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+      EXPORTING input  = ls_in-kunnr
+      IMPORTING output = ls_in-kunnr.
+
+    CONDENSE ls_in-mail NO-GAPS.
+
+    CLEAR ls_out.
+    ls_out-zeile = lv_line.
+    ls_out-kunnr = ls_in-kunnr.
+    ls_out-mail  = ls_in-mail.
+
+    IF ls_in-bukrs IS NOT INITIAL.
+      ls_out-bukrs  = ls_in-bukrs.
+      ls_out-status = 'E'.
+      ls_out-msg    = 'FI-Ebene (Buchungskreis) noch nicht implementiert'.
+      APPEND ls_out TO gt_out.
+      CONTINUE.
+    ENDIF.
+
+    SELECT vkorg, vtweg, spart
+      FROM knvv
+      WHERE kunnr = @ls_in-kunnr
+        AND vkorg IN @s_vkorg
+        AND loevm = @space
+      INTO TABLE @DATA(lt_vv).
+
+    IF ls_in-vkorg IS NOT INITIAL.
+      DELETE lt_vv WHERE vkorg <> ls_in-vkorg.
+    ENDIF.
+
+    IF lt_vv IS INITIAL.
+      ls_out-status = 'E'.
+      ls_out-msg    = 'Debitor in keinem passenden Vertriebsbereich (KNVV)'.
+      APPEND ls_out TO gt_out.
+      CONTINUE.
+    ENDIF.
+
+    LOOP AT lt_vv INTO DATA(ls_vv).
+      ls_out-vkorg = ls_vv-vkorg.
+      ls_out-vtweg = ls_vv-vtweg.
+      ls_out-spart = ls_vv-spart.
+      APPEND ls_out TO gt_out.
+    ENDLOOP.
+  ENDLOOP.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+FORM get_adr6_entry USING    iv_kunnr TYPE kunnr
+                    CHANGING cs_adr6  TYPE ty_adr6_key
+                             cv_found TYPE abap_bool.
+  DATA lv_adrnr TYPE kna1-adrnr.
+
+  CLEAR: cs_adr6, cv_found.
+
+  SELECT SINGLE adrnr
+    FROM kna1
+    WHERE kunnr = @iv_kunnr
+    INTO @lv_adrnr.
+
+  IF sy-subrc <> 0 OR lv_adrnr IS INITIAL.
+    RETURN.
+  ENDIF.
+
+* Standardsatz der Organisationsadresse bevorzugen
+  SELECT SINGLE addrnumber, persnumber, date_from, consnumber, smtp_addr
+    FROM adr6
+    WHERE addrnumber = @lv_adrnr
+      AND persnumber = @space
+      AND flgdefault = @abap_true
+    INTO @cs_adr6.
+
+* Falls kein Standardsatz markiert ist, ersten vorhandenen Satz verwenden
+  IF sy-subrc <> 0.
+    SELECT SINGLE addrnumber, persnumber, date_from, consnumber, smtp_addr
+      FROM adr6
+      WHERE addrnumber = @lv_adrnr
+        AND persnumber = @space
+      INTO @cs_adr6.
+  ENDIF.
+
+  IF sy-subrc = 0.
+    cv_found = abap_true.
+  ENDIF.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+FORM check_rows.
+  DATA: lt_dup     TYPE HASHED TABLE OF ty_out
+                   WITH UNIQUE KEY kunnr vkorg vtweg spart,
+        ls_adr6    TYPE ty_adr6_key,
+        lv_found   TYPE abap_bool,
+        lv_smtp_ok TYPE abap_bool.
+
+  FIELD-SYMBOLS <r> TYPE ty_out.
+
+  SELECT SINGLE kunnr
+    FROM /afi/dbc_cu_add
+    WHERE send_format  = @p_fmt
+      AND send_channel = @p_chn
+    INTO @DATA(lv_dummy).
+
+  IF sy-subrc <> 0.
+    MESSAGE 'Kombination Format/Kanal kommt in /AFI/DBC_CU_ADD noch nicht vor' TYPE 'I'.
+  ENDIF.
+
+  LOOP AT gt_out ASSIGNING <r> WHERE status IS INITIAL.
+    <r>-status = 'T'.
+
+    IF p_chn = 'MA'.
+      IF <r>-mail IS INITIAL
+         OR NOT matches( val   = <r>-mail
+                         regex = '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' ).
+        <r>-status = 'E'.
+        <r>-msg    = 'E-Mail fehlt oder ungültig'.
+        CONTINUE.
+      ENDIF.
+    ENDIF.
+
+    INSERT <r> INTO TABLE lt_dup.
+    IF sy-subrc <> 0.
+      <r>-status = 'E'.
+      <r>-msg    = 'Doppelter Schlüssel in der Datei'.
+      CONTINUE.
+    ENDIF.
+
+    SELECT SINGLE send_format, send_channel, mail, check_merge_pdfs
+      FROM /afi/dbc_cu_add
+      WHERE kunnr = @<r>-kunnr
+        AND vkorg = @<r>-vkorg
+        AND vtweg = @<r>-vtweg
+        AND spart = @<r>-spart
+      INTO @DATA(ls_old).
+
+    IF sy-subrc <> 0.
+      IF p_ins = space.
+        <r>-status = 'E'.
+        <r>-msg = 'Kein Satz in /AFI/DBC_CU_ADD (Neuanlage nicht erlaubt)'.
+      ELSE.
+        <r>-msg = 'Satz wird neu angelegt'.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+
+    lv_smtp_ok = abap_true.
+    IF p_adr6 = abap_true.
+      PERFORM get_adr6_entry USING <r>-kunnr
+                             CHANGING ls_adr6 lv_found.
+*     Kein ADR6-Satz bedeutet: SMTP-Adresse muss im Echtlauf neu angelegt werden.
+*     Deshalb darf die Zeile nicht als unveraendert markiert werden.
+      IF lv_found = abap_false.
+        lv_smtp_ok = abap_false.
+      ENDIF.
+    ENDIF.
+
+    IF ls_old-send_format = p_fmt
+       AND ls_old-send_channel = p_chn
+       AND ls_old-mail = <r>-mail
+       AND ( p_merge = space OR ls_old-check_merge_pdfs = abap_true )
+       AND lv_smtp_ok = abap_true.
+      <r>-status = 'U'.
+      <r>-msg    = 'Unverändert'.
+      CONTINUE.
+    ENDIF.
+
+    IF ls_old-mail IS NOT INITIAL
+       AND ls_old-mail <> <r>-mail
+       AND p_ovr = space.
+      <r>-status = 'E'.
+      <r>-msg = |Abweichende E-Mail vorhanden: { ls_old-mail }|.
+      CONTINUE.
+    ENDIF.
+  ENDLOOP.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+FORM create_adr6_email USING    iv_kunnr TYPE kunnr
+                                iv_mail  LIKE ls_mail_dummy-mail
+                       CHANGING cv_ok    TYPE abap_bool
+                                cv_msg   TYPE string.
+  DATA: lv_adrnr TYPE kna1-adrnr,
+        lt_smtp  TYPE STANDARD TABLE OF adsmtp,
+        ls_smtp  TYPE adsmtp,
+        lt_error TYPE STANDARD TABLE OF addr_error,
+        lv_smtp  TYPE adr6-smtp_addr.
+
+  CLEAR: cv_ok, cv_msg.
+
+  SELECT SINGLE adrnr
+    FROM kna1
+    WHERE kunnr = @iv_kunnr
+    INTO @lv_adrnr.
+
+  IF sy-subrc <> 0 OR lv_adrnr IS INITIAL.
+    cv_msg = 'Keine Adressnummer in KNA1 vorhanden'.
+    RETURN.
+  ENDIF.
+
+* Sicherheit: Ist inzwischen ein ADR6-Satz vorhanden, nichts ueberschreiben.
+  SELECT SINGLE addrnumber
+    FROM adr6
+    WHERE addrnumber = @lv_adrnr
+      AND persnumber = @space
+    INTO @DATA(lv_existing).
+  IF sy-subrc = 0.
+    cv_ok  = abap_true.
+    cv_msg = 'ADR6 bereits befuellt, nicht geaendert'.
+    RETURN.
+  ENDIF.
+
+  lv_smtp = iv_mail.
+  CLEAR ls_smtp.
+  ls_smtp-smtp_addr  = lv_smtp.
+  ls_smtp-updateflag = 'I'.
+  APPEND ls_smtp TO lt_smtp.
+
+* Kommunikationsdaten in den BAS-Adresspuffer aufnehmen.
+  CALL FUNCTION 'ADDR_COMM_MAINTAIN'
+    EXPORTING
+      address_number = lv_adrnr
+      table_type     = 'ADSMTP'
+      check_address  = 'X'
+    TABLES
+      comm_table     = lt_smtp
+      error_table    = lt_error.
+
+  IF lt_error IS NOT INITIAL.
+    cv_msg = 'ADDR_COMM_MAINTAIN meldet Fehler'.
+    RETURN.
+  ENDIF.
+
+* Gepufferte Adressaenderung auf die Datenbank schreiben.
+  CALL FUNCTION 'ADDR_SINGLE_SAVE'
+    EXPORTING
+      address_number = lv_adrnr
+      person_number  = space
+      address_type   = '1'.
+
+* Kontrolle, ob der SMTP-Satz tatsaechlich erzeugt wurde.
+  SELECT SINGLE smtp_addr
+    FROM adr6
+    WHERE addrnumber = @lv_adrnr
+      AND persnumber = @space
+      AND smtp_addr  = @lv_smtp
+    INTO @DATA(lv_mail_check).
+
+  IF sy-subrc = 0.
+    cv_ok  = abap_true.
+    cv_msg = 'ADR6 neu angelegt'.
+  ELSE.
+    cv_msg = 'SMTP-Adresse konnte nicht in ADR6 angelegt werden'.
+  ENDIF.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+FORM save_rows.
+  DATA: ls_new   TYPE /afi/dbc_cu_add,
+        ls_adr6  TYPE ty_adr6_key,
+        lv_found TYPE abap_bool,
+        lv_key   TYPE rstable-varkey,
+        lv_fmt   TYPE /afi/dbc_cu_add-send_format,
+        lv_chn   TYPE /afi/dbc_cu_add-send_channel,
+        lv_mail  TYPE /afi/dbc_cu_add-mail,
+        lv_merge TYPE /afi/dbc_cu_add-check_merge_pdfs,
+        lv_adr6_ok TYPE abap_bool,
+        lv_adr6_msg TYPE string.
+
+  FIELD-SYMBOLS <r> TYPE ty_out.
+
+  lv_fmt = p_fmt.
+  lv_chn = p_chn.
+  IF p_merge = abap_true.
+    lv_merge = abap_true.
+  ENDIF.
+
+  LOOP AT gt_out ASSIGNING <r> WHERE status = 'T'.
+    lv_mail = <r>-mail.
+
+    CONCATENATE sy-mandt <r>-kunnr <r>-vkorg <r>-vtweg <r>-spart
+      INTO lv_key RESPECTING BLANKS.
+
+    CALL FUNCTION 'ENQUEUE_E_TABLE'
+      EXPORTING
+        mode_rstable = 'E'
+        tabname      = '/AFI/DBC_CU_ADD'
+        varkey       = lv_key
+      EXCEPTIONS
+        foreign_lock  = 1
+        system_failure = 2
+        OTHERS         = 3.
+
+    IF sy-subrc <> 0.
+      <r>-status = 'E'.
+      <r>-msg    = 'Satz ist gesperrt'.
+      CONTINUE.
+    ENDIF.
+
+    IF p_merge = abap_true.
+      UPDATE /afi/dbc_cu_add
+        SET send_format      = lv_fmt
+            send_channel     = lv_chn
+            mail             = lv_mail
+            check_merge_pdfs = lv_merge
+        WHERE kunnr = <r>-kunnr
+          AND vkorg = <r>-vkorg
+          AND vtweg = <r>-vtweg
+          AND spart = <r>-spart.
+    ELSE.
+      UPDATE /afi/dbc_cu_add
+        SET send_format  = lv_fmt
+            send_channel = lv_chn
+            mail         = lv_mail
+        WHERE kunnr = <r>-kunnr
+          AND vkorg = <r>-vkorg
+          AND vtweg = <r>-vtweg
+          AND spart = <r>-spart.
+    ENDIF.
+
+    IF sy-subrc = 0.
+      <r>-status = 'S'.
+      <r>-msg    = 'Geändert'.
+    ELSEIF p_ins = abap_true.
+      CLEAR ls_new.
+      ls_new-kunnr       = <r>-kunnr.
+      ls_new-vkorg       = <r>-vkorg.
+      ls_new-vtweg       = <r>-vtweg.
+      ls_new-spart       = <r>-spart.
+      ls_new-send_format = lv_fmt.
+      ls_new-send_channel = lv_chn.
+      ls_new-mail        = lv_mail.
+      IF p_merge = abap_true.
+        ls_new-check_merge_pdfs = abap_true.
+      ENDIF.
+
+      INSERT /afi/dbc_cu_add FROM ls_new.
+      IF sy-subrc = 0.
+        <r>-status = 'S'.
+        <r>-msg    = 'Neu angelegt'.
+      ELSE.
+        <r>-status = 'E'.
+        <r>-msg    = 'Anlage fehlgeschlagen'.
+      ENDIF.
+    ELSE.
+      <r>-status = 'E'.
+      <r>-msg    = 'Kein Satz vorhanden'.
+    ENDIF.
+
+*   ADR6 nur bei erfolgreicher AFI-Verarbeitung behandeln.
+*   Bestehende SMTP-Adressen bleiben unangetastet. Fehlt der ADR6-Satz,
+*   wird er ueber die SAP Business Address Services neu angelegt.
+    IF <r>-status = 'S' AND p_adr6 = abap_true.
+      PERFORM get_adr6_entry USING <r>-kunnr
+                             CHANGING ls_adr6 lv_found.
+      IF lv_found = abap_true.
+        <r>-msg = |{ <r>-msg }; ADR6 bereits befuellt, nicht geaendert|.
+      ELSE.
+        PERFORM create_adr6_email USING <r>-kunnr <r>-mail
+                                  CHANGING lv_adr6_ok lv_adr6_msg.
+        IF lv_adr6_ok = abap_true.
+          <r>-msg = |{ <r>-msg }; { lv_adr6_msg }|.
+        ELSE.
+          <r>-status = 'E'.
+          <r>-msg = |AFI geaendert; { lv_adr6_msg }|.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+
+    CALL FUNCTION 'DEQUEUE_E_TABLE'
+      EXPORTING
+        mode_rstable = 'E'
+        tabname      = '/AFI/DBC_CU_ADD'
+        varkey       = lv_key.
+  ENDLOOP.
+
+  COMMIT WORK.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+FORM show_log.
+  DATA lo_alv TYPE REF TO cl_salv_table.
+
+  TRY.
+      cl_salv_table=>factory(
+        IMPORTING r_salv_table = lo_alv
+        CHANGING  t_table      = gt_out ).
+
+      lo_alv->get_functions( )->set_all( abap_true ).
+      lo_alv->get_columns( )->set_optimize( abap_true ).
+
+      DATA(lo_cols) = lo_alv->get_columns( ).
+      lo_cols->get_column( 'ZEILE'  )->set_medium_text( 'Excel-Zeile' ).
+      lo_cols->get_column( 'KUNNR'  )->set_medium_text( 'Debitor' ).
+      lo_cols->get_column( 'VKORG'  )->set_medium_text( 'Verkaufsorg.' ).
+      lo_cols->get_column( 'VTWEG'  )->set_medium_text( 'Vertriebsweg' ).
+      lo_cols->get_column( 'SPART'  )->set_medium_text( 'Sparte' ).
+      lo_cols->get_column( 'BUKRS'  )->set_medium_text( 'Buchungskreis' ).
+      lo_cols->get_column( 'MAIL'   )->set_medium_text( 'E-Mail-Adresse' ).
+      lo_cols->get_column( 'STATUS' )->set_medium_text( 'Status' ).
+      lo_cols->get_column( 'MSG'    )->set_medium_text( 'Meldung' ).
+
+      lo_alv->display( ).
+    CATCH cx_salv_msg cx_salv_not_found.
+  ENDTRY.
+ENDFORM.
