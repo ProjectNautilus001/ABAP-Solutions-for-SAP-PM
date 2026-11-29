@@ -1,0 +1,1433 @@
+*&---------------------------------------------------------------------*
+*& Report YFISAKB0_NEU_BWA_BK_VARI_START
+*&---------------------------------------------------------------------*
+*& Kopie von YFISAKB0_NEU_BWA mit Varianten Start.
+*& Christian Student (ZD4) 09.09.2026
+*&---------------------------------------------------------------------*
+REPORT YFISAKB0_NEU_BWA_BK_VARI_START
+                 MESSAGE-ID  zf
+                 LINE-SIZE   132
+                 LINE-COUNT  65
+                 NO STANDARD PAGE HEADING.
+*******************************************************************************
+* Stahmer 01/2011:
+* Kopie von YFISAKB0_NEU_BWA.
+* BK statt in Selektionsbild nun in Uploaddatei! KRK wird aus BK abgeleitet.
+* Komplett keine Buchung und keine Mappe wenn Gesamtsaldo nicht Null.
+* Komplett keine Buchung und keine Mappe wenn Saldo bei BK-Wechsel nicht Null.
+* Komplett keine Buchung und keine Mappe wenn ein BK unbekannt.
+* Kostenstelle kann numerische und alphanumerische Zeichen enthalten.
+* Uploaddatei darf Leerzeilen enthalten.
+*
+* Author     : Blömer, E. (SWB AG)
+* Datum      : 25.05.2000
+* Reportart  : Report    ( )     Batch-Input (x)      Include   ( )
+*              Sonstiges/others  ( )                  Modulpool   ( )
+* Änderungen : Zeichen/Datum       Art der Änderung
+*              E.Blömer/30082000   Auftrag kann alphanumerisch sein!
+*
+*
+* Änderung : 04.12.2000 durch Holger Bolz
+*            Anzeige der Belegnummer
+*            24.02.2003 durch Holger Bolz
+*            Aufnahme des Feldes Bewegungsart
+*            16.10.2003 durch Holger Bolz
+*            Aufnahme des Feldes Partnergesellschaft
+*
+*
+************************************************************************
+* Bezeichnung  : Allgemeine Sachkontenbuchung                         *
+*                per Batch-Input  oder Direkte Verbuchung!            *
+*                                                                     *
+* Beschreibung : Das Programm liest Daten aus einer Excel-Tabelle per *
+*                Upload ein und bereitet diese für die Verbuchung per *
+*                Batch-Input auf. Die Sachkontenbuchung hat die Trans-*
+*                aktion F-02.                                         *
+*                (siehe Dokumentation!)                                *
+************************************************************************
+************************************************************************
+* Änderungen / Ergänzungen:                                            *
+************************************************************************
+* Entwickler: Eckert, PITCon                                           *
+* Datum: 09.05.2018                                                    *
+* Kürzel: RE_Unicode                                                   *
+* Beschreibung: Unicodeumstellung                                      *
+************************************************************************
+* Stahmer 3/2026:                                                      *
+* Steuermeldedatum als Belegkopffeld(Kannfeld) im Selektionsbild.      *
+* Falls in einer Buchung Steurkennzeichen komplett in allen            *
+* Buchungszeilen fehlt, wird eine Fehlermappe erzeugt.                 *                                                                     *
+*----------------------------------------------------------------------*
+*      T A B E L L E N                                                 *
+*----------------------------------------------------------------------*
+TABLES:  t001,                         "Buchungskreise
+         t100,                         "Nachrichten
+         t006,                         "Maßeinheiten
+         skb1,                         "Sachkontenstamm (Buchungskreis)
+         csks,                         "Kostenstellenstammsatz
+         aufk,                         "Aufträge
+         tbsl.                         "Buchungsschlüssel
+
+TABLES:  rlgrap,rf014.                       "Struktur Programmfelder
+*----------------------------------------------------------------------*
+*     I N T E R N E  D A T E N F E L D E R                             *
+*----------------------------------------------------------------------*
+* ............... Include's für Daten und Makros ................... *
+INCLUDE zside30e.                      "Daten allgemein im INCLUDE
+INCLUDE zsframd2.                      "Datendeklaration BTCI
+INCLUDE zsframd3.   "Unterroutinen BTCI    - Original ZSFRAMX3
+*.................. Dataset .......................................... *
+
+TYPES: BEGIN OF xlsdat,                "Zur Ausgabe über i_xlsdat
+          bkrs        LIKE bkpf-bukrs, "Stahmer
+          bschl       LIKE tbsl-bschl,
+          sakto       LIKE skb1-saknr,
+          betrg       LIKE bseg-wrbtr, "Nettobetrag
+          mwskz       LIKE skb1-mwskz,
+          kostl       LIKE csks-kostl,
+          aufnr       LIKE aufk-aufnr,
+          menge       LIKE bseg-menge,
+          meins       LIKE bseg-meins,
+          zuonr       LIKE bseg-zuonr,
+          sgtxt       LIKE bseg-sgtxt,  "Positionstext
+          bktxt       LIKE bkpf-bktxt,
+          bewar       LIKE bseg-bewar,
+          vbund       LIKE bseg-vbund,                 " Bolz 16.10.2003
+          kz_error(1) TYPE n,
+          hinweis(50) TYPE c,
+      END OF xlsdat.
+
+DATA: h_bkrs(4)          TYPE c,                          " Stahmer
+      h_bkrs_my_tab(4)   TYPE c,                          " Stahmer
+      h_1_bkrs_my_tab(4) TYPE c,                          " Stahmer
+      h_first_kstl       TYPE i,                          " Stahmer     " RE_Unicode
+      h_second_kstl      TYPE i.                          " Stahmer     " RE_Unicode
+
+DATA: w_physname(128)   TYPE c.
+
+DATA: w_rseumod LIKE rseumod,
+      w_maxsel  LIKE rseumod-tbmaxsel.
+
+DATA:  ld_i TYPE i,
+       ld_flag TYPE c,
+       d_strg1(12) TYPE c.
+
+DATA: s_first            TYPE c,
+      h_titel(80)        TYPE c,       "Überschrift für Protokoll
+      h_temp(255)        TYPE c,       "temporäre Zeile
+      h_kostl(10)        TYPE n,       "
+      h_naufnr(12)       TYPE n,
+*(DEL)h_aufnr(12)        type n,
+      h_aufnr(12)        TYPE c,
+      h_sakton(10)       TYPE n,
+      h_kont             LIKE cobk-varnr,  "Kontierungsart  AUFTR/KOSTL
+      h_betrag(15)       TYPE c,
+      h_menge(13)        TYPE c,
+      h_saldo            LIKE bseg-wrbtr,
+      h_saldo_my_tab     LIKE bseg-wrbtr,                            "Stahmer
+      h_bschl_my_tab(2)  TYPE c,                                     "Stahmer
+      h_1_bschl_my_tab(2) TYPE c,                                    "Stahmer
+      h_mappe_offen      TYPE c,       "KZ BI-Mappe geöffnet
+      h_seitennr(3)      TYPE n,
+      h_msg              TYPE i,       "Kzch für Fehler             " RE_Unicode
+      h_buzei_ges        TYPE i,       "Anz. Buchungszeilen gesamt  " RE_Unicode
+      h_buzei            TYPE i,       "Anz. Buchungszeilen         " RE_Unicode
+      h_anz_calls        TYPE i,       "Anzahl Call Transaktion
+      h_anz_trans        TYPE i,       "Anzahl Transaktionen
+      h_anzahl_bdc       TYPE i,       "Anzahl BI-Mappen
+      h_line             TYPE i,       "Anzahl Zeilen der Datei     " RE_Unicode
+      h_anztab           TYPE i,       "Anzahl Zeilen der int. Tabelle    " RE_Unicode
+      h_text(60)         TYPE c,       "Fehlertext für Protokoll
+      h_lfdnr(5)         TYPE n,
+      h_lfd(5)           TYPE n,
+      h_lmenge(15)       TYPE c,
+      h_sakto(10)        TYPE c,
+      h_btc(1)           TYPE c,
+      h_error(1)         TYPE c,
+      h_bschl(2)        TYPE c.
+
+DATA: kzch_liste      TYPE i,       "Überschrift Liste              " RE_Unicode
+      kzch_err        TYPE i.       "Überschrift Fehlerprotokoll    " RE_Unicode
+
+* ............... Konstanten ....................................... *
+CONSTANTS: c_disp(1)   VALUE 'X',      "Kennzeichen für Fehleranzeige
+           con_kostl   LIKE cobk-varnr  VALUE 'KOSTL',
+           con_aufnr   LIKE cobk-varnr  VALUE 'AUF  '.
+
+* ............... Typ-Definitionen ................................. *
+
+DATA:  dmode TYPE c VALUE 'A'.         "  A = Anzeigemodus
+"  E = nur Fehler anzeigen
+"  N = Nichts anzeigen
+
+* ............... interne Tabellen ................................. *
+
+DATA:  BEGIN OF messtab OCCURS 0.
+        INCLUDE STRUCTURE bdcmsgcoll.
+DATA:  END OF messtab.
+
+DATA: i_xlsdat TYPE xlsdat OCCURS 0 WITH HEADER LINE.
+"Inhalt: Kopie von I_XLSDAT
+DATA: c_xlsdat TYPE xlsdat OCCURS 0 WITH HEADER LINE.
+
+DATA: BEGIN OF i_message OCCURS 0,
+        id(40)         TYPE c,         "Verarbeitungsart M/A/T
+        ta_ok          TYPE i,         "Anzahl Transaktionen erfolgreich
+        ta_ko          TYPE i,         "Anzahl Transaktionen fehlerhaft
+        bi_ok          TYPE i,         "Anzahl BI-Mappen erstellt
+      END OF i_message.
+
+DATA: BEGIN OF htab OCCURS 0,
+        hline(100) TYPE c,
+      END OF htab.
+
+DATA: BEGIN OF my_table OCCURS 100,    "Eingelesene Datei
+      bkrs(4)      TYPE c,             " Stahmer Buchungskreis
+      bschl(2)     TYPE c,             "Buchungsschlüssel
+      sakto(10)    TYPE c,             "Sachkonto
+      betrg(15)    TYPE c,             "Nettobetrag
+      mwskz(2)     TYPE c,             "Steuerkennzeichen
+      kostl(10)    TYPE c,             "Kostenstelle
+      aufnr(10)    TYPE c,             "Auftrag
+      menge(13)    TYPE c,             "Menge
+      meins(3)     TYPE c,             "Mengeneinheit
+      zuonr(18)    TYPE c,             "Zuordnungsnummer
+      sgtxt(50)    TYPE c,             "Positionstext
+      bewar(3)     TYPE c,             "Bewegungsart
+      vbund(6)     TYPE c.             " Bolz 16.10.2003
+*            Aufnahme des Feldes Bewegungsart
+DATA: END OF my_table.
+
+
+*----------------------------------------------------------------------*
+*        A U S W A H L K R I T E R I E N  SELEKTIONSBILD FESTLEGEN     *
+*----------------------------------------------------------------------*
+PARAMETERS: pa_msel     LIKE rseumod-tbmaxsel DEFAULT '100' NO-DISPLAY.
+PARAMETERS: pa_cnt(5)   TYPE n  DEFAULT '5000' NO-DISPLAY.
+
+SELECTION-SCREEN BEGIN OF BLOCK w_block_001
+                 WITH  FRAME TITLE text-001.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 01(20) text-004.
+
+* parameters: pa_fipcm(50) type c.       "Dateiname
+PARAMETERS: pa_fipcm  LIKE rlgrap-filename DEFAULT " RE_Unicode
+ 'C:\TEMP\yfisakbo3.PRN'.
+
+
+SELECTION-SCREEN END OF LINE.
+"BTCI-Mappenname
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 01(20) text-005.
+PARAMETERS: bi_map1(14)  TYPE c DEFAULT 'YFI_SAKBU0_BK'.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN END OF BLOCK w_block_001.
+
+SELECTION-SCREEN BEGIN OF BLOCK w_block_002
+                 WITH  FRAME TITLE text-002.
+PARAMETERS: pa_blart   LIKE  bkpf-blart     DEFAULT 'SA',
+            pa_peri    LIKE  bkpf-monat     DEFAULT sy-datum+4(2),
+            pa_waers   LIKE  bkpf-waers     DEFAULT 'EUR'.
+* Stahmer    PA_BUKRS   LIKE  BKPF-BUKRS     DEFAULT '12',
+* Stahmer    PA_KOKRS   LIKE  AUFK-KOKRS     DEFAULT '12  ' OBLIGATORY.
+SELECTION-SCREEN SKIP.
+PARAMETERS: pa_budat   LIKE  bkpf-budat     DEFAULT sy-datum,
+            pa_bldat   LIKE  bkpf-bldat     DEFAULT sy-datum,
+            pa_STMD    LIKE  bkpf-vatdate,     "Steuermeldedatum                             "Stahmer 3/26  Steuermeldedatum
+            pa_bktxt   LIKE  bkpf-bktxt.       "Belegkopftext
+
+SELECTION-SCREEN END OF BLOCK w_block_002.
+
+SELECTION-SCREEN BEGIN OF BLOCK w_block_003
+                 WITH  FRAME TITLE text-003.
+
+SELECTION-SCREEN BEGIN OF LINE.
+PARAMETERS: pa_btc    RADIOBUTTON GROUP mod DEFAULT 'X'.
+SELECTION-SCREEN COMMENT 03(20) text-r02.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+PARAMETERS: pa_ctr    RADIOBUTTON GROUP mod.
+SELECTION-SCREEN COMMENT 03(18) text-r01.
+SELECTION-SCREEN POSITION 33.
+PARAMETERS: pa_mode   AS CHECKBOX DEFAULT ' '.
+SELECTION-SCREEN COMMENT 36(30) text-012.
+SELECTION-SCREEN END OF LINE.
+PARAMETERS: pa_liste  AS CHECKBOX DEFAULT 'X'.
+
+SELECTION-SCREEN END OF BLOCK w_block_003.
+
+*----------------------------------------------------------------------*
+*        V O R S C H L A G S W E R T E    INITIALISIEREN               *
+*----------------------------------------------------------------------*
+
+INITIALIZATION.
+*   ............... Initialisierung Anzahl Datensätze ................ *
+
+  IF s_first IS INITIAL.
+    "User-spezifsiche Werte lesen
+    s_first = x_yes.                                        "HB 18.10.01
+    PERFORM rseumod_select(saplsetb) CHANGING w_rseumod.
+    IF NOT w_rseumod-tbmaxsel IS INITIAL.
+      pa_msel = w_rseumod-tbmaxsel.
+    ENDIF.
+  ENDIF.
+
+
+AT SELECTION-SCREEN.
+  "Berechtigungsprüfung
+  AUTHORITY-CHECK OBJECT 'S_DATASET'
+                  ID  'ACTVT'     FIELD '33'
+                  ID  'FILENAME'  FIELD '*'
+                  ID  'PROGRAM'   FIELD '*'.
+  IF sy-subrc <> 0.
+    MESSAGE e208(00) WITH
+           'Sie haben keine Berechtigung zum Programmstart!'.
+  ENDIF.
+
+  IF pa_mode IS INITIAL.
+    dmode = 'N'.
+  ELSE.
+    dmode = 'A'.
+  ENDIF.
+
+  " Christian Student (ZD4) Variante automatisch beim Start abfragen
+  IF sy-batch IS INITIAL.
+    PERFORM ask_variant_name.
+  ENDIF.
+
+*  Holger Bolz (ST3)   22.09.2003
+*   IF PA_PERI NE PA_BUDAT+4(2).
+*     MESSAGE E208(00) WITH  'Buchungsmonat ungleich Periode!'.
+*   ENDIF.
+
+AT SELECTION-SCREEN ON pa_blart.
+  IF pa_blart EQ space.
+    MESSAGE e208(00) WITH 'Belegart fehlt!'.
+  ENDIF.
+
+AT SELECTION-SCREEN ON pa_waers.
+  IF pa_waers EQ space.
+    MESSAGE e208(00) WITH 'Belegwährung fehlt!'.
+  ENDIF.
+
+*  Stahmer AT SELECTION-SCREEN ON PA_BUKRS.
+*  IF PA_BUKRS EQ SPACE.
+*    MESSAGE E208(00) WITH 'Buchungskreis fehlt!'.
+*  ENDIF.
+
+*  Stahmer AT SELECTION-SCREEN ON PA_KOKRS.
+*  IF PA_KOKRS EQ SPACE.
+*    MESSAGE E208(00) WITH 'Kostenrechnungskreis fehlt!'.
+*  ENDIF.
+
+AT SELECTION-SCREEN ON pa_budat.
+  IF pa_budat EQ 0.
+    MESSAGE e208(00) WITH 'Buchungsdatum fehlt!'.
+  ENDIF.
+
+AT SELECTION-SCREEN ON pa_bldat.
+  IF pa_bldat EQ 0.
+    MESSAGE e208(00) WITH 'Belegdatum fehlt!'.
+  ENDIF.
+
+AT SELECTION-SCREEN ON pa_mode.
+  IF pa_mode EQ 'X' AND
+     pa_ctr  EQ space.
+    MESSAGE e208(00) WITH
+           'Manuelle Verbuchung nur für Direkte Verbuchung!'.
+  ENDIF.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR pa_fipcm.    " RE_Uniocde
+
+  PERFORM fileselector.
+
+*----------------------------------------------------------------------*
+*        V E R A R B E I T U N G                                       *
+*----------------------------------------------------------------------*
+
+START-OF-SELECTION.
+
+
+  bi_mappe = bi_map1.
+
+  w_physname = pa_fipcm.
+  REFRESH: htab, my_table.
+  CLEAR: h_lfd, h_lfdnr, htab.
+  CLEAR: h_kont.                       "Kontierungsart
+  CLEAR: h_anztab.                     "Anzahl gültiger Sätze
+*                                      "Daten in int. Tabelle einlesen
+  PERFORM daten_einlesen.
+
+  IF h_anztab GT 0.                    "Mindest. 1 Satz in int. Tabelle
+*                                      "Eingelesene Daten verarbeiten
+    PERFORM verarbeitung_xlsdat.
+
+  ENDIF.
+
+  h_titel = 'Verarbeitung '.           "Überschrift
+  h_titel+14(26) = pa_fipcm.
+
+  IF h_saldo NE 0.
+    SKIP 3.
+    WRITE: / '  Fehler:  Der Saldo hat einen Wert ungleich 0!'.
+    SKIP 2.
+  ENDIF.
+*                                      "Ausgabe Protokoll
+  PERFORM protokoll_xlsdat.
+  CLEAR: i_xlsdat.
+  REFRESH i_xlsdat.
+
+  IF pa_liste IS INITIAL.              "Protokoll nicht ausgeben
+    IF h_line GT 0.
+      MESSAGE i208(00) WITH
+        ' V e r a r b e i t u n g    d u r c h g e f ü h r t  !'.
+    ELSE.
+      MESSAGE i208(00) WITH
+        ' Es erfolgte  k e i n e   Verarbeitung !'.
+    ENDIF.
+  ENDIF.
+
+END-OF-SELECTION.
+
+*                                      "Listüberschriften
+TOP-OF-PAGE.
+
+  FORMAT INTENSIFIED OFF COLOR COL_HEADING.
+  h_seitennr = sy-pagno.
+
+  WRITE:  /01 sy-datum DD/MM/YYYY,
+           13 text-t01,
+           118 'Seite ',
+           126 h_seitennr(3).
+  WRITE:  /22 h_titel.
+
+  IF kzch_err EQ 1.
+    WRITE: /01(132) 'Fehlerliste:'.
+    ULINE (132).
+  ELSEIF kzch_liste EQ 1.
+    WRITE: /01 'Liste der eingelesenen Sachkonten aus der Excel-Datei'.
+    WRITE: /01 'LfdNr.',
+            08 'BKRS',
+            14 'Bschl',
+            21 'Konto',
+            32 'Betrag',
+            48 'Mwskz',
+            54 'Kostenst.',
+            65 'Auftrag',
+            76 'Menge',
+            91 'M.einh.',
+            100 'Zuordnung'.
+    WRITE: /08 'Positionstext',
+            59 'Bewegungsart',
+            75 'Partnergesellschaft'." Bolz 16.10.2003
+    ULINE (132).
+  ENDIF.
+
+"FORM ASK_VARIANT_NAME Christian Student (ZD4) 09.09.2026
+"Korrektur 09.09.2026: P_VAR/P_FRONT/P_BATCH/P_FFILE/P_ADIR/P_FILE
+"existierten in diesem Report nicht (Syntaxfehler "Feld P_VAR unbekannt").
+"Statt fester, falscher Feldnamen wird die Variante jetzt generisch per
+"Field-Symbol auf die tatsächlichen Selektionsfelder (PA_..., BI_MAP1)
+"dieses Reports gemappt.
+FORM ask_variant_name.
+  TYPES:
+    BEGIN OF ty_rsparam_255,
+      selname TYPE c LENGTH 8,
+      kind    TYPE c LENGTH 1,
+      sign    TYPE c LENGTH 1,
+      option  TYPE c LENGTH 2,
+      low     TYPE c LENGTH 255,
+      high    TYPE c LENGTH 255,
+    END OF ty_rsparam_255.
+
+  DATA:
+    lt_fields    TYPE STANDARD TABLE OF sval,
+    ls_field     TYPE sval,
+    lv_return    TYPE c LENGTH 1,
+    lv_valid     TYPE abap_bool,
+    lv_variant   TYPE raldb_vari,
+    lt_rsparams  TYPE STANDARD TABLE OF ty_rsparam_255,
+    ls_rsparams  TYPE ty_rsparam_255.
+
+  STATICS: sv_last_variant TYPE raldb_vari.   " merkt sich Eingabe für erneuten Popup-Vorschlag
+
+  FIELD-SYMBOLS: <fs_para> TYPE any.
+
+  lv_valid = abap_false.
+
+  WHILE lv_valid = abap_false.
+    CLEAR: lt_fields, ls_field.
+    ls_field-tabname   = 'VARID'.
+    ls_field-fieldname = 'VARIANT'.
+    ls_field-fieldtext = 'Reportvariante'.
+    ls_field-field_obl = 'X'.
+    ls_field-value     = sv_last_variant.   " zuletzt eingegebenen Namen vorschlagen
+    APPEND ls_field TO lt_fields.
+
+    CALL FUNCTION 'POPUP_GET_VALUES'
+      EXPORTING
+        popup_title = 'Variante für KSB1-Export eingeben'
+      IMPORTING
+        returncode  = lv_return
+      TABLES
+        fields      = lt_fields
+      EXCEPTIONS
+        error_in_fields = 1
+        OTHERS          = 2.
+
+    IF lv_return = 'A' OR sy-subrc <> 0.
+      " Abbruch durch den User, Schleife verlassen, Selektionsbild
+      " bleibt bei den bisherigen Werten (Default bzw. Batch-Vorbelegung).
+      EXIT.
+    ENDIF.
+
+    READ TABLE lt_fields INTO ls_field INDEX 1.
+    CHECK sy-subrc = 0.
+
+    lv_variant = ls_field-value.
+    TRANSLATE lv_variant TO UPPER CASE.
+    sv_last_variant = lv_variant.
+
+    " Kompletten Varianteninhalt lesen
+    REFRESH lt_rsparams.
+    CALL FUNCTION 'RS_VARIANT_CONTENTS_255'
+      EXPORTING
+        report                = sy-repid
+        variant               = lv_variant
+      TABLES
+        valutab               = lt_rsparams
+      EXCEPTIONS
+        variant_non_existent  = 1
+        variant_obj_not_found = 2
+        OTHERS                = 3.
+
+    IF sy-subrc <> 0.
+      MESSAGE 'Variante existiert nicht' TYPE 'I'.
+    ELSE.
+      lv_valid = abap_true.
+
+      " Gespeicherte Feldwerte der Variante generisch auf die
+      " gleichnamigen Selektionsfelder dieses Reports übertragen.
+      " ASSIGN (name) funktioniert nur, wenn SELNAME exakt dem
+      " Feldnamen auf dem Selektionsbild entspricht (z.B. PA_BLART).
+      LOOP AT lt_rsparams INTO ls_rsparams.
+        UNASSIGN <fs_para>.
+        ASSIGN (ls_rsparams-selname) TO <fs_para>.
+        IF sy-subrc = 0.
+          <fs_para> = ls_rsparams-low.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+  ENDWHILE.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+*       FORM DATEN_EINLESEN                                           *
+*---------------------------------------------------------------------*
+*       Sequentielle Dateien lesen und Daten in interne Tabellen      *
+*       speichern.                                                    *
+*---------------------------------------------------------------------*
+FORM daten_einlesen.
+
+* RE_Unicode
+* local Data
+  DATA: lv_filename TYPE string,
+        lv_filetype TYPE char10.
+
+*  CALL FUNCTION 'UPLOAD'                   " RE_Unicode
+*    EXPORTING
+*      filename            = w_physname
+*      filetype            = 'ASC'
+*      item                = 'EXCEL-Tabelle '
+*      filemask_mask       = '*.PRN'
+*    IMPORTING
+*      filesize            = ld_i
+*      cancel              = ld_flag
+*      act_filename        = rlgrap-filename
+*      act_filetype        = rlgrap-filetype
+*    TABLES
+*      data_tab            = my_table
+*    EXCEPTIONS
+*      conversion_error    = 1
+*      invalid_table_width = 2
+*      invalid_type        = 3
+*      no_batch            = 4
+*      unknown_error       = 5
+*      OTHERS              = 6.
+
+*  OPEN DATASET W_PHYSNAME IN BINARY MODE.        " RE_Unicode
+
+  lv_filename = w_physname.          " RE_Unicode
+  lv_filetype = 'ASC'.               " RE_Unicode
+
+  CALL METHOD cl_gui_frontend_services=>gui_upload      " RE_Unicode
+    EXPORTING
+      filename                = lv_filename
+      filetype                = lv_filetype
+    CHANGING
+      data_tab                = my_table[]
+    EXCEPTIONS
+      file_open_error         = 1
+      file_read_error         = 2
+      no_batch                = 3
+      gui_refuse_filetransfer = 4
+      invalid_type            = 5
+      no_authority            = 6
+      unknown_error           = 7
+      bad_data_format         = 8
+      header_not_allowed      = 9
+      separator_not_allowed   = 10
+      header_too_long         = 11
+      unknown_dp_error        = 12
+      access_denied           = 13
+      dp_out_of_memory        = 14
+      disk_full               = 15
+      dp_timeout              = 16
+      not_supported_by_gui    = 17
+      error_no_gui            = 18
+      OTHERS                  = 19.
+
+  "Anzahl eingelesener Zeilen
+  DESCRIBE TABLE my_table LINES h_line.
+
+* Je Zeile aus der Excel-Datei die Inhalte prüfen und in die interne
+* Tabelle stellen.
+* Die Einzelwerte je Spalte sind nur Hilfsfelder, während der allg. Teil
+* zur weiteren Verarbeitung (Mappe / Portokoll) herangezogen wird!!
+*                                      "Dateiinhalte je Satz umsetzen
+*                                      "und in Tabelle I_XLSDAT setzen
+  LOOP AT my_table.
+
+    CLEAR: i_xlsdat.
+
+    IF my_table EQ space       OR      "Leerrzeile
+       my_table-bschl EQ 'BK'.         " Stahmer Textzeile
+      CONTINUE.
+    ENDIF.
+
+*                                                            Stahmer Prüfung Buchungskreis
+
+
+    SELECT SINGLE * FROM t001 WHERE bukrs EQ my_table-bkrs.
+    IF sy-subrc <> 0.
+      MESSAGE e001(00) WITH '  BK' my_table-bkrs'nicht vorhanden!Keine Buchung erfolgt!'.
+    ELSE.
+      i_xlsdat-bkrs = my_table-bkrs.
+    ENDIF.
+
+*                                      "Prüfung Buchungsschlüssel
+    IF my_table-bschl NE space.
+
+      SELECT SINGLE * FROM tbsl WHERE bschl EQ my_table-bschl.
+      IF sy-subrc <> 0.
+        MOVE 1 TO i_xlsdat-kz_error.   "Fehlerkzch in alle Zeilen setz
+      ELSE.
+        i_xlsdat-bschl = my_table-bschl.
+      ENDIF.
+    ELSE.
+      MOVE 1 TO i_xlsdat-kz_error.     "Fehlerkzch in alle Zeilen setzen
+    ENDIF.
+
+*                                      "Prüfung des Sachkontos
+    CLEAR h_msg.
+    IF my_table-sakto NE space.
+
+      PERFORM lesen_skb1 USING my_table-sakto.
+      IF h_msg EQ 1.
+        MOVE 1 TO i_xlsdat-kz_error.
+      ENDIF.
+      i_xlsdat-sakto = my_table-sakto.
+      IF NOT skb1-mwskz IS INITIAL.    "Konto mit Umsatzsteuerkzch
+        IF NOT my_table-mwskz IS INITIAL.
+          i_xlsdat-mwskz = my_table-mwskz.
+        ELSE.
+          i_xlsdat-mwskz = my_table-mwskz.  "SKB1-MWSKZ.
+        ENDIF.
+      ENDIF.
+    ELSE.                              "Sachkonto fehlt
+      i_xlsdat-mwskz = my_table-mwskz.
+    ENDIF.
+
+*                                      "Prüfung Betragswerte (Nettowert)
+    IF my_table-betrg  NE space.
+      h_betrag = my_table-betrg.
+      IF my_table-betrg CS ','.
+        IF sy-fdpos LT 15.
+          MOVE '.' TO h_betrag+sy-fdpos(1).
+        ENDIF.
+      ENDIF.
+      MOVE h_betrag TO i_xlsdat-betrg.
+    ELSE.                              "Betrag  fehlt
+      IF NOT my_table-sakto IS INITIAL.
+        CLEAR: h_text, htab.
+        h_text = 'Betrag fehlt! '.
+        ADD 1 TO h_lfd.
+        CONCATENATE h_lfd '  ' h_text ' ' my_table-betrg
+                    INTO htab-hline SEPARATED BY space.
+        APPEND htab.
+        MOVE 1 TO i_xlsdat-kz_error.
+      ENDIF.
+    ENDIF.
+
+
+    IF h_saldo_my_tab = 0.                                      "Stahmer
+      CLEAR h_bschl_my_tab.
+      CLEAR h_1_bschl_my_tab.
+      CLEAR h_1_bkrs_my_tab.
+    ENDIF.
+
+    IF h_1_bschl_my_tab NE '1'.
+      h_bschl_my_tab = my_table-bschl.
+      h_1_bschl_my_tab = '1'.
+    ENDIF.
+
+    IF h_1_bkrs_my_tab EQ '1'.
+      IF h_saldo_my_tab NE 0 AND h_bkrs_my_tab NE my_table-bkrs.
+        MESSAGE e208(00) WITH 'Saldo bei BK-Wechsel nicht Null.Keine Buchung!'.
+      ENDIF.
+    ENDIF.
+
+    h_bkrs_my_tab = my_table-bkrs.
+    h_1_bkrs_my_tab = '1'.
+
+    IF my_table-bschl EQ h_bschl_my_tab.
+      h_saldo_my_tab = h_saldo_my_tab + i_xlsdat-betrg.
+    ELSE.
+      h_saldo_my_tab = h_saldo_my_tab - i_xlsdat-betrg.
+    ENDIF.                                                             "Stahmer
+
+
+    IF sy-tabix = h_line.                                             "Stahmer Keine Buchung wenn Gesamtsaldo ne Null
+      IF h_saldo_my_tab NE 0.
+        MESSAGE e208(00) WITH 'Saldo Gesamt nicht Null!Keine Buchung erfolgt!'.
+      ENDIF.
+    ENDIF.
+
+
+    " Stahmer Prüfung Kostenstelle
+* Lücke innerhalb der KstAngabe wird nicht korrigiert
+
+    IF my_table-kostl NE space.
+      CONDENSE my_table-kostl.
+      IF my_table-kostl CO ' 0,1,2,3,4,5,6,7,8,9'.       "numerisch
+
+        IF my_table-kostl CA space.
+          h_first_kstl = sy-fdpos.
+          IF my_table-kostl+h_first_kstl CA '0,1,2,3,4,5,6,7,8,9'.   "wenn Lücke innerh. der KstAngabe dann
+          ELSE.                                                       "keine Formatierung
+            h_kostl = my_table-kostl.
+            my_table-kostl  = h_kostl.
+          ENDIF.
+        ENDIF.
+
+      ENDIF.                                              "alphanumerisch
+    ENDIF.                                                        " Stahmer
+
+
+
+
+    SELECT SINGLE * FROM csks WHERE kokrs EQ my_table-bkrs        "Stahmer
+                              AND   kostl EQ my_table-kostl.
+    IF sy-subrc <> 0.                  "Fehlerprotokoll
+*      clear: h_text, htab.
+*      h_text = 'Kostenstelle nicht vorhanden'.
+*      add 1 to h_lfd.
+*      concatenate h_lfd '  ' my_table-kostl '  ' h_text
+*                  into htab-hline separated by space.
+*      append htab.
+*     move 1 to i_xlsdat-kz_error.     "Fehlerkzch in alle zeilen setzen
+    ELSE.
+      MOVE my_table-kostl TO i_xlsdat-kostl.
+      h_kont = con_kostl.              "Kontierungsart: auf Kostenst.
+    ENDIF.
+
+*                                      "Prüfung Auftrag
+    CLEAR h_aufnr.
+    CLEAR sy-subrc.                                         "30082000
+    IF my_table-aufnr CO ' 0123456789'. "Numerische Auftragsnummer
+      h_naufnr = my_table-aufnr.                            "30082000
+      h_aufnr = h_naufnr.                                   "30082000
+      my_table-aufnr  = h_aufnr+2(10).
+    ELSE.                               "Alphanumerisch      "30082000
+      h_aufnr = my_table-aufnr.
+      IF h_aufnr NE space.                                  "30082000
+        WHILE h_aufnr+0(1) EQ space.                        "30082000
+          SHIFT h_aufnr.                                    "30082000
+        ENDWHILE.                                           "30082000
+        my_table-aufnr = h_aufnr.                           "30082000
+      ENDIF.                                                "30082000
+    ENDIF.
+    SELECT SINGLE * FROM aufk WHERE aufnr EQ h_aufnr.
+    IF sy-subrc <> 0.                  "Fehlerprotokoll
+*      clear: h_text, htab.
+*      h_text = 'Auftrag nicht vorhanden'.
+*      add 1 to h_lfd.
+*      concatenate h_lfd '  ' my_table-aufnr '  ' h_text
+*                  into htab-hline separated by space.
+*      append htab.
+*     move 1 to i_xlsdat-kz_error.     "Fehlerkzch in alle zeilen setzen
+    ELSE.
+      MOVE my_table-aufnr TO i_xlsdat-aufnr.
+      h_kont = con_aufnr.              "Kontierungsart: auf Kostenst.
+    ENDIF.
+
+*                                      "Prüfung Menge
+    IF NOT my_table-menge IS INITIAL.
+      h_menge = my_table-menge.
+      IF my_table-menge CS ','.
+        IF sy-fdpos LT 15.
+          MOVE '.' TO h_menge+sy-fdpos(1).
+        ENDIF.
+      ENDIF.
+      MOVE h_menge TO i_xlsdat-menge.
+    ENDIF.
+
+*                                      "Prüfung Mengeneinheit
+    IF NOT my_table-meins IS INITIAL.
+      SELECT SINGLE * FROM t006 WHERE msehi EQ my_table-meins.
+      IF sy-subrc <> 0.
+        CLEAR: h_text, htab.
+        h_text = 'Ungültige Mengeneinheit!'.
+        ADD 1 TO h_lfd.
+        CONCATENATE h_lfd '  ' my_table-meins '  ' h_text
+                    INTO htab-hline SEPARATED BY space.
+        APPEND htab.
+        MOVE 1 TO i_xlsdat-kz_error.   "Fehlerkzch
+      ELSE.
+        MOVE my_table-meins TO i_xlsdat-meins.
+      ENDIF.
+    ENDIF.
+*                                      "Zuordnungsnr
+    IF NOT my_table-zuonr IS INITIAL.
+      MOVE my_table-zuonr TO i_xlsdat-zuonr.
+    ENDIF.
+*                                      "Positionstext
+    IF NOT my_table-sgtxt IS INITIAL.
+      MOVE my_table-sgtxt TO i_xlsdat-sgtxt.
+    ENDIF.
+
+************************************************************************
+*             Einfügen der Bewegungsart: Bolz 21.02.2003               *
+    IF NOT my_table-bewar IS INITIAL.
+      MOVE my_table-bewar TO i_xlsdat-bewar.
+    ENDIF.
+*                                                                      *
+************************************************************************
+
+************************************************************************
+*             Einfügen der Partnergesellschaft: Bolz 16.10.2003
+
+    IF NOT my_table-vbund IS INITIAL.
+      MOVE my_table-vbund TO i_xlsdat-vbund.
+    ENDIF.
+*                                                                      *
+************************************************************************
+
+
+
+
+*                                      "Belegtext aus Parametereingabe
+    MOVE pa_bktxt TO i_xlsdat-bktxt.
+
+*                                     "Je Sachkonto ein Tabelleneintrag!
+    IF i_xlsdat-sakto  NE space OR
+       i_xlsdat-betrg  NE space.
+      APPEND i_xlsdat.
+      ADD 1 TO h_anztab.
+    ENDIF.
+
+  ENDLOOP.
+
+ENDFORM.                    "DATEN_EINLESEN
+*---------------------------------------------------------------------*
+*       FORM LESEN_SKB1                                               *
+*---------------------------------------------------------------------*
+*       Sachkonto prüfen                                              *
+*---------------------------------------------------------------------*
+FORM lesen_skb1 USING l_sakto.
+
+  CLEAR: h_sakto, h_msg.
+  IF l_sakto CO ' 0123456789'.
+    h_sakton = l_sakto.
+    h_sakto = h_sakton.
+  ELSE.
+    h_sakto = l_sakto.
+  ENDIF.
+
+  SELECT SINGLE * FROM skb1 WHERE bukrs = my_table-bkrs    "Stahmer
+                            AND   saknr = h_sakto.
+  IF sy-subrc <> 0.                    "Fehlerprotokoll
+    CLEAR: h_text, htab.
+    h_text = 'Sachkonto ist nicht vorhanden'.
+    ADD 1 TO h_lfd.
+    CONCATENATE h_lfd '  ' h_sakto '  ' h_text
+                INTO htab-hline SEPARATED BY space.
+    APPEND htab.
+    h_msg = 1.
+  ENDIF.
+
+ENDFORM.                    "LESEN_SKB1
+*---------------------------------------------------------------------*
+*       FORM VERARBEITUNG_XLSDAT                                      *
+*---------------------------------------------------------------------*
+*       Eingabedaten aus der Excel-Datei in Batch-Input Mappe         *
+*       stellen und per Call Transaction buchen.                      *
+*---------------------------------------------------------------------*
+FORM verarbeitung_xlsdat.
+
+* Stahmer
+
+*  IF PA_BTC NE SPACE.                  "Selektion: Batch-Input
+*                                      "Kostenrechnungskreis für BTCI:
+*    PERFORM DYNPRO USING 'X' 'SAPLSPO4' '0100'.
+*   PERFORM DYNPRO USING ' ' 'SVALD-VALUE(1)      ' PA_KOKRS.
+*    PERFORM DYNPRO USING ' ' 'BDC_OKCODE          ' '/0'.
+*    BI_TCODE = 'OKKS'.
+
+*    PERFORM BDC_EINFUEGEN USING SPACE '  '.
+*  ENDIF.
+
+*                                      "Sachkontenbuchung BTCI:
+*  BI_TCODE = 'F-02'.                   "Transaktion: Sachkontenbuchung
+
+*
+
+  "Tabelle in BTCI ausgeben:
+  "Stahmer
+
+  LOOP AT i_xlsdat.
+
+
+
+
+
+    IF pa_btc NE space.                  "Selektion: Batch-Input
+*                                      "Kostenrechnungskreis für BTCI:
+      IF h_bkrs <> i_xlsdat-bkrs.
+
+
+        PERFORM dynpro USING 'X' 'SAPLSPO4' '0100'.
+        PERFORM dynpro USING ' ' 'SVALD-VALUE(1)      ' i_xlsdat-bkrs.   "Stahmer
+        PERFORM dynpro USING ' ' 'BDC_OKCODE          ' '/0'.
+        bi_tcode = 'OKKS'.
+
+        PERFORM bdc_einfuegen USING space '  '.
+
+
+        h_bkrs = i_xlsdat-bkrs.
+
+      ENDIF.
+
+    ENDIF.
+    "Stahmer
+
+    bi_tcode = 'F-02'.                   "Transaktion: Sachkontenbuchung
+
+
+
+
+
+
+
+
+
+    CLEAR h_kont.                      "Kontierungsart Auftr/Kostl
+
+*                                      "Einzelbuchungen
+    ADD 1 TO h_buzei_ges.              "Anzahl Buchungszeilen gesamt
+
+    IF h_saldo EQ 0 AND
+       h_buzei EQ 0.
+      "Dynprofolge:
+      PERFORM dynpro_100.
+
+      PERFORM copy_xlsdat.             "Aktuellen Satz merken.
+      CONTINUE.                        "Nächsten Satz einlesen.
+    ENDIF.
+
+    PERFORM dynprofolge.
+
+    PERFORM copy_xlsdat.               "Aktuellen Satz merken.
+
+
+    IF i_xlsdat-kz_error EQ 1.         "Fehler => immer BTCI erzeugen
+      h_error = 1.                     "Kzch für Erzeugung Mappe
+    ENDIF.
+
+
+    IF h_saldo = 0.                    "Letzter Satz für Beleg
+*
+      h_btc = pa_btc.                  "Selektion merken
+      IF h_error EQ 1.                 "Fehler im Satz => immer BTC!!
+        pa_btc = 'X'.
+      ENDIF.
+      "BTCI-Mappe schreiben
+      PERFORM bdc_einfuegen USING space i_xlsdat-hinweis.
+************************************************************************
+      IF i_xlsdat-bschl NE space.                               "HB 04.12.2000
+        MODIFY i_xlsdat.                                        "HB 04.12.2000
+      ENDIF.                                                    "HB 04.12.2000
+************************************************************************
+
+
+      pa_btc = h_btc.                  "Ursprüngliche Selektion!
+
+    ENDIF.
+
+  ENDLOOP.
+
+  PERFORM bdc_close.
+
+  COMMIT WORK.
+
+ENDFORM.                    "VERARBEITUNG_XLSDAT
+
+*---------------------------------------------------------------------*
+*       FORM DYNPRO_100                                               *
+*---------------------------------------------------------------------*
+*       Dynpro 100                                                    *
+*---------------------------------------------------------------------*
+FORM dynpro_100.
+
+*                                      "Feldzuweisungen für Dynpro 0100
+  PERFORM dynpro USING 'X' 'SAPMF05A' '0100'.
+  "Erfassungsdatum (Belegdatum)
+  PERFORM dynpro USING ' ' 'BKPF-BLDAT          ' pa_bldat.
+  "Buchungsdatum
+  PERFORM dynpro USING ' ' 'BKPF-Budat          ' pa_budat.
+  "Auftragsart: Sachkonto
+  PERFORM dynpro USING ' ' 'BKPF-BLART          ' pa_blart.
+
+  "Steuermeldedatum
+  IF NOT pa_STMD IS INITIAL.
+  PERFORM dynpro USING ' ' 'BKPF-VATDATE        ' pa_STMD.                         "Stahmer 3/26   Steuermeldedatum
+  endif.
+
+  "Buchungskreis
+  PERFORM dynpro USING ' ' 'BKPF-BUKRS          ' i_xlsdat-bkrs.
+  "Währungsschlüssel
+  PERFORM dynpro USING ' ' 'BKPF-WAERS          ' pa_waers.
+  "Belegkopftext
+  PERFORM dynpro USING ' ' 'BKPF-BKTXT          ' i_xlsdat-bktxt.
+  "Buchungsschlüssel
+  PERFORM dynpro USING ' ' 'RF05A-NEWBS         ' i_xlsdat-bschl.
+  "Sachkonto
+  PERFORM dynpro USING ' ' 'RF05A-NEWKO         ' i_xlsdat-sakto.
+  "OK-CODE
+  PERFORM dynpro USING ' ' 'BDC_OKCODE          ' '/00 '.
+  "Cursor-Position
+  PERFORM dynpro USING ' ' 'BDC_CURSOR          ' 'RF05A-NEWKO' .
+
+  h_bschl = i_xlsdat-bschl.            "Bschl für Vorz.wechsel merken
+
+  h_buzei = 1.
+  h_saldo = i_xlsdat-betrg.
+
+ENDFORM.                    "DYNPRO_100
+
+*---------------------------------------------------------------------*
+*       FORM DYNPROFOLGE                                              *
+*---------------------------------------------------------------------*
+*       Dynpro  0300                                                  *
+*       Dynpro  0002     Für Auftrag oder Kostenstelle                *
+*---------------------------------------------------------------------*
+
+FORM dynprofolge.
+
+  PERFORM dynpro USING 'X' 'SAPMF05A' '0300'.
+
+  IF i_xlsdat-bschl NE h_bschl.        "Gegenbuchung
+    h_saldo = h_saldo - i_xlsdat-betrg.
+  ELSE.
+    h_saldo = h_saldo + i_xlsdat-betrg.
+  ENDIF.
+
+  PERFORM dynpro USING ' ' 'BSEG-WRBTR          ' c_xlsdat-betrg.
+
+  IF h_buzei EQ 1.
+    PERFORM dynpro USING ' ' 'BDC_CURSOR          ' 'BKPF-XMWST'.
+    PERFORM dynpro USING ' ' 'BKPF-XMWST          '  'X'.
+  ENDIF.
+
+
+
+  IF c_xlsdat-mwskz NE space.
+    PERFORM dynpro USING ' ' 'BSEG-MWSKZ          ' c_xlsdat-mwskz.
+
+
+  ENDIF.
+
+  IF NOT c_xlsdat-zuonr IS INITIAL.
+    PERFORM dynpro USING ' ' 'BSEG-ZUONR          ' c_xlsdat-zuonr.
+  ENDIF.
+
+*  IF NOT I_XLSDAT-MENGE IS INITIAL.
+  IF NOT c_xlsdat-menge IS INITIAL.
+    PERFORM dynpro USING ' ' 'BSEG-MENGE        ' c_xlsdat-menge.
+  ENDIF.
+
+*  IF NOT I_XLSDAT-MEINS IS INITIAL.
+  IF NOT c_xlsdat-meins IS INITIAL.
+    PERFORM dynpro USING ' ' 'BSEG-MEINS        ' c_xlsdat-meins.
+  ENDIF.
+
+  IF NOT c_xlsdat-sgtxt IS INITIAL.
+    PERFORM dynpro USING ' ' 'BSEG-SGTXT          ' c_xlsdat-sgtxt.
+  ENDIF.
+
+*  PERFORM DYNPRO USING ' ' 'DKACB-FMORE         ' 'X'.
+
+
+*  PERFORM DYNPRO USING ' ' 'RF05A-NEWBS         ' I_XLSDAT-BSCHL.
+*  PERFORM DYNPRO USING ' ' 'RF05A-NEWKO         ' I_XLSDAT-SAKTO.
+*  PERFORM DYNPRO USING ' ' 'BDC_CURSOR          ' 'RF05A-NEWKO'.
+
+  PERFORM dynpro USING ' ' 'BDC_OKCODE          ' '=ZK'.
+
+
+
+
+**********************************DYNPRO 0002*************************
+
+  PERFORM dynpro USING 'X' 'SAPLKACB' '0002'.
+
+  IF NOT c_xlsdat-kostl IS INITIAL.
+    PERFORM dynpro USING ' ' 'COBL-KOSTL          ' c_xlsdat-kostl.
+  ENDIF.
+  IF NOT c_xlsdat-aufnr IS INITIAL.
+    PERFORM dynpro USING ' ' 'COBL-AUFNR          ' c_xlsdat-aufnr.
+  ENDIF.
+  IF NOT c_xlsdat-bewar IS INITIAL.
+    PERFORM dynpro USING ' ' 'COBL-RMVCT          ' c_xlsdat-bewar.
+  ENDIF.
+
+  PERFORM dynpro USING ' ' 'BDC_OKCODE            ' '=ENTE'.
+
+
+
+
+**********************************DYNPRO 0330*************************
+
+  PERFORM dynpro USING 'X' 'SAPMF05A' '0330'.
+
+  PERFORM dynpro USING ' ' 'BDC_CURSOR              ' 'RF05A-NEWKO'.
+  PERFORM dynpro USING ' ' 'BDC_OKCODE              ' '/00'.
+  IF NOT c_xlsdat-vbund IS INITIAL.
+    PERFORM dynpro USING ' ' 'BSEG-VBUND        ' c_xlsdat-vbund.
+  ENDIF.
+  PERFORM dynpro USING ' ' 'RF05A-NEWBS          ' i_xlsdat-bschl.
+  PERFORM dynpro USING ' ' 'RF05A-NEWKO          ' i_xlsdat-sakto.
+
+  ADD 1 TO h_buzei.
+
+  " => Beleg erzeugen
+  IF h_saldo EQ 0.                     " nur bei Saldowert Null!
+
+
+
+
+
+**********************************DYNPRO 0300*************************
+
+    PERFORM dynpro USING 'X' 'SAPMF05A' '0300'.
+
+    PERFORM dynpro USING ' ' 'BSEG-WRBTR          ' i_xlsdat-betrg.
+    IF NOT i_xlsdat-menge IS INITIAL.
+      PERFORM dynpro USING ' ' 'BSEG-MENGE        ' i_xlsdat-menge.
+    ENDIF.
+    IF NOT i_xlsdat-meins IS INITIAL.
+      PERFORM dynpro USING ' ' 'BSEG-MEINS        ' i_xlsdat-meins.
+    ENDIF.
+    IF i_xlsdat-mwskz NE space.
+      PERFORM dynpro USING ' ' 'BSEG-MWSKZ          ' i_xlsdat-mwskz.
+*      PERFORM DYNPRO USING ' ' 'BKPF-XMWST          '  'X'.
+
+    ENDIF.
+    IF NOT i_xlsdat-zuonr IS INITIAL.
+      PERFORM dynpro USING ' ' 'BSEG-ZUONR          ' i_xlsdat-zuonr.
+    ENDIF.
+    IF NOT i_xlsdat-sgtxt IS INITIAL.
+      PERFORM dynpro USING ' ' 'BSEG-SGTXT          ' i_xlsdat-sgtxt.
+    ENDIF.
+
+    PERFORM dynpro USING ' ' 'BDC_OKCODE          ' '=ZK'.
+*    PERFORM DYNPRO USING ' ' 'DKACB-FMORE         ' 'X'.
+
+
+
+
+**********************************DYNPRO 0002*************************
+
+    PERFORM dynpro USING 'X' 'SAPLKACB' '0002'.
+
+    IF NOT i_xlsdat-kostl IS INITIAL.
+      PERFORM dynpro USING ' ' 'COBL-KOSTL          ' i_xlsdat-kostl.
+    ENDIF.
+    IF NOT i_xlsdat-aufnr IS INITIAL.
+      PERFORM dynpro USING ' ' 'COBL-AUFNR          ' i_xlsdat-aufnr.
+    ENDIF.
+    IF NOT i_xlsdat-bewar IS INITIAL.
+      PERFORM dynpro USING ' ' 'COBL-RMVCT          ' i_xlsdat-bewar.
+    ENDIF.
+    PERFORM dynpro USING ' ' 'BDC_OKCODE          ' '=ENTE'.
+
+
+
+
+**********************************DYNPRO 0330*************************
+
+
+    PERFORM dynpro USING 'X' 'SAPMF05A' '0330'.
+    PERFORM dynpro USING ' ' 'BDC_CURSOR              ' 'BSEG-CCBTC'.
+    IF NOT i_xlsdat-vbund IS INITIAL.
+      PERFORM dynpro USING ' ' 'BSEG-VBUND        ' i_xlsdat-vbund.
+    ENDIF.
+    PERFORM dynpro USING ' ' 'BDC_OKCODE              ' '=BU'.
+
+
+
+
+
+    h_buzei = 0.
+
+  ENDIF.                               "Saldo = 0.
+
+ENDFORM.                    "DYNPROFOLGE
+
+*&---------------------------------------------------------------------*
+*&      Form  COPY_XLSDAT
+*&---------------------------------------------------------------------*
+*       Aktuellen Satz in der Struktur C_XLSDAT merken.
+*----------------------------------------------------------------------*
+FORM copy_xlsdat.
+
+  CLEAR c_xlsdat.
+  c_xlsdat = i_xlsdat.
+
+ENDFORM.                               " COPY_XLSDAT
+
+
+*---------------------------------------------------------------------*
+*       FORM PROTOKOLL_XLSDAT                                         *
+*---------------------------------------------------------------------*
+*       Buchungsprotokoll und Express-Mail aufbereiten                *
+*---------------------------------------------------------------------*
+FORM protokoll_xlsdat.
+
+  CLEAR: kzch_liste, kzch_err.
+  IF h_lfd GT 0.                       "Fehler aufgetreten
+    kzch_err = 1.
+    LOOP AT htab.
+      WRITE: / htab-hline.
+    ENDLOOP.
+    kzch_err = 0.
+  ENDIF.
+
+  IF pa_liste = 'X'.                   "Protokoll ausgeben
+    kzch_liste = 1.
+    NEW-PAGE.
+    LOOP AT i_xlsdat.
+      ADD 1 TO h_lfdnr.
+      WRITE: /   h_lfdnr,
+              08 i_xlsdat-bkrs,
+              14 i_xlsdat-bschl,
+              21 i_xlsdat-sakto,
+              32 i_xlsdat-betrg,
+              48 i_xlsdat-mwskz,
+              54 i_xlsdat-kostl,
+              65 i_xlsdat-aufnr,
+              76 i_xlsdat-menge,
+              91 i_xlsdat-meins,
+              100 i_xlsdat-zuonr.
+      WRITE: /08 i_xlsdat-sgtxt,
+              59 i_xlsdat-bewar,
+              75 i_xlsdat-vbund. " Bolz 16.10.2003
+
+      IF i_xlsdat-hinweis NE space.
+        WRITE: /50 i_xlsdat-hinweis.
+        SKIP.
+      ENDIF.
+
+    ENDLOOP.
+    CLEAR: kzch_liste, kzch_err.
+    SKIP 3.
+    WRITE: / 'Ergebnis der Verarbeitung: '.
+
+    SKIP 1.
+    WRITE: /01
+           'Anzahl Transaktionen DIREKTE VERBUCHUNG erfolgreich   : ',
+            h_anz_calls.
+    SKIP 2.
+    WRITE: /01
+           'Anzahl Batch-Input Mappen erstellt                    : ',
+           h_anzahl_bdc.
+    SKIP.
+    WRITE: /01
+           'Anzahl Transaktionen in BI-Mappe                      : ',
+           h_anz_trans.
+
+  ENDIF.
+
+  CLEAR: h_anz_calls, h_anz_trans, h_anzahl_bdc.
+
+ENDFORM.                    "PROTOKOLL_XLSDAT
+
+*---------------------------------------------------------------------*
+*       FORM BDC_OPEN                                                 *
+*---------------------------------------------------------------------*
+*       Öffnen einer Batch-Input-Mappe und Anzahl merken              *
+*---------------------------------------------------------------------*
+FORM bdc_open.
+  PERFORM bdc_open_group.
+  ADD 1 TO h_anzahl_bdc.
+  h_mappe_offen = 'X'.
+ENDFORM.                    "BDC_OPEN
+*---------------------------------------------------------------------*
+*       FORM BDC_CLOSE                                                *
+*---------------------------------------------------------------------*
+*       Schließen der geöffneten Batch-Input Mappe                    *
+*---------------------------------------------------------------------*
+FORM bdc_close.
+  IF h_mappe_offen = 'X'.
+    h_anz_trans = h_anz_trans + bi_cnt_tcode.
+    PERFORM bdc_close_group.
+  ENDIF.
+  h_mappe_offen = ' '.
+ENDFORM.                    "BDC_CLOSE
+*---------------------------------------------------------------------*
+*       FORM BDC_EINFUEGEN                                            *
+*---------------------------------------------------------------------*
+*       Fügt die BDC-Tabelle (bdc_tab) in die Batch-Input Mappe       *
+*       L_MESSAGE     Rückgabe der Belegnummer oder Fehlernachricht   *
+*       L_MAPPE       Transaktion in die BI-Mappe stellen (Fehler)    *
+*---------------------------------------------------------------------*
+FORM bdc_einfuegen USING l_mappe l_message.
+
+  DATA: h_quotient       TYPE f,
+        h_anteile        TYPE i.
+
+  STATICS: h_last_step   TYPE i.
+  CLEAR messtab. REFRESH messtab.
+
+  IF pa_btc EQ space.                  "Selektion: CAll Transaction
+
+    IF l_mappe IS INITIAL.             "Keine Fehler
+      CALL TRANSACTION bi_tcode        "Transaktion (F-02) aufrufen
+                  USING bdc_tab        "Tab. mit Aufbau BTCI-Mappe
+                  MODE dmode           "Anzeigemodus: N / A
+                  UPDATE 'S'           "Synchrone Verbuchung
+                  MESSAGES INTO messtab. "Tabelle mit Fehlermeldungen
+
+      IF sy-subrc = 0.
+        CLEAR bdc_tab. REFRESH bdc_tab.
+        PERFORM message_erstellen USING h_temp 'S'.
+        l_message = h_temp.
+        ADD 1 TO h_anz_calls.
+        EXIT.
+      ELSE.
+        PERFORM message_erstellen USING h_temp 'E'.
+        ADD 1 TO h_lfd.
+        CONCATENATE h_lfd 'E:' h_temp
+                    INTO htab-hline SEPARATED BY space.
+        APPEND htab.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+  IF h_mappe_offen IS INITIAL.         "Noch keine Mappe geöffnet
+    PERFORM bdc_open.
+  ENDIF.
+
+  IF bi_cnt_tcode = pa_cnt.            "Anzahl Transaktionen prüfen
+    PERFORM bdc_close.
+    CLEAR bi_cnt_tcode.
+    PERFORM bdc_open.
+  ENDIF.
+  PERFORM bdc_insert.                  "BTCI-Transakt. in BTCI-Mappe
+
+  h_quotient = bi_cnt_tcode / 500.     " Alle 500 Transaktionen
+  h_anteile  = TRUNC( h_quotient ).    " einen Commit Work ausführen
+  IF h_anteile > h_last_step.
+    COMMIT WORK.
+    h_last_step = h_anteile.
+  ENDIF.
+ENDFORM.                    "BDC_EINFUEGEN
+
+
+*---------------------------------------------------------------------*
+*       FORM MESSAGE_ERSTELLEN                                        *
+*---------------------------------------------------------------------*
+*       Fehlermeldung erstellen                                       *
+*---------------------------------------------------------------------*
+*  -->  L_MESSAGE                                                     *
+*---------------------------------------------------------------------*
+FORM message_erstellen USING l_message l_msgtyp.
+
+  IF l_msgtyp EQ 'E'.
+    l_message = text-f01.
+    READ TABLE messtab WITH KEY msgtyp = l_msgtyp.
+    IF sy-subrc <> 0.
+      READ TABLE messtab WITH KEY msgtyp = 'S'.
+    ENDIF.
+  ELSE.
+    READ TABLE messtab WITH KEY msgtyp = l_msgtyp.
+  ENDIF.
+  IF sy-subrc = 0.
+    SELECT SINGLE * FROM t100          "Nachrichtentext lesen
+         WHERE sprsl = messtab-msgspra
+         AND   arbgb = messtab-msgid
+         AND   msgnr = messtab-msgnr.
+    IF sy-subrc = 0.
+      l_message = t100-text.
+      REPLACE '&' WITH messtab-msgv1 INTO l_message.
+      CONDENSE l_message.
+      REPLACE '&' WITH messtab-msgv2 INTO l_message.
+      CONDENSE l_message.
+      REPLACE '&' WITH messtab-msgv3 INTO l_message.
+      CONDENSE l_message.
+      REPLACE '&' WITH messtab-msgv4 INTO l_message.
+      CONDENSE l_message.
+      REPLACE '$' WITH messtab-msgv1 INTO l_message.
+      CONDENSE l_message.
+      REPLACE '$' WITH messtab-msgv2 INTO l_message.
+      CONDENSE l_message.
+      REPLACE '$' WITH messtab-msgv3 INTO l_message.
+      CONDENSE l_message.
+      REPLACE '$' WITH messtab-msgv4 INTO l_message.
+      CONDENSE l_message.
+    ENDIF.
+  ENDIF.
+ENDFORM.                    "MESSAGE_ERSTELLEN
+
+*&---------------------------------------------------------------------*
+*&      Form  FILESELECTOR
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM fileselector .
+
+  CALL FUNCTION 'WS_FILENAME_GET'
+       EXPORTING
+*           DEF_FILENAME     = ' '
+            def_path         = pa_fipcm
+            mask             = ',*.*,*.*.'
+            mode             = 'O'
+*           TITLE            = ' '
+       IMPORTING
+            filename         = pa_fipcm
+*           RC               =
+       EXCEPTIONS
+            inv_winsys       = 1
+            no_batch         = 2
+            selection_cancel = 3
+            selection_error  = 4
+            OTHERS           = 5.
+
+ENDFORM.                    " FILESELECTOR
+
+*   =============== Ende Source =======================================*
