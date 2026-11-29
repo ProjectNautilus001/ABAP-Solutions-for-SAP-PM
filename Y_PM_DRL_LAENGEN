@@ -1,0 +1,630 @@
+*&---------------------------------------------------------------------*
+*& Report  Y_PM_DRL_LAENGEN
+*&---------------------------------------------------------------------*
+*& IH-Auftragsliste (analog RIAUFK20) mit summierter Gesamtlänge der
+*& Druckrohrleitung (DRL).
+*&
+*& Der Auftrag hängt am DRL-Platz (z.B. PW153_DL). Der Report geht die
+*& komplette Hierarchie der untergeordneten technischen Plätze durch
+*& (beliebig viele Ebenen / Zweige), liest je Platz das Merkmal "Länge"
+*& der Klasse DL_ABSCHNITT (Klassenart 003) und summiert alle Werte.
+*& ECC 6.0 / klassische Syntax (keine Inline-Deklarationen)
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+*& Author     : Student, Christian
+*& date       : 06.11.2026
+*& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
+*&              Sonstiges/others  ( )                  Modulpool   ( )
+*&
+*&----------------------------------------------------------------------*
+*& Änderungshistorie                                                    *
+*& Datum      Benutzer:                  Grund                          *
+*& ---------- ----------------- --------------------------------------- *
+*& 11.11.2026 Student, Christian  Datum Checkliste aus TOA02 ergänzt    *
+
+REPORT y_pm_drl_laengen.
+
+TABLES: aufk, afih, iloa.
+*----------------------------------------------------------------------*
+* Typen
+*----------------------------------------------------------------------*
+TYPES: BEGIN OF ty_auf,
+         aufnr TYPE aufk-aufnr,
+         auart TYPE aufk-auart,
+         erdat TYPE aufk-erdat,
+         ernam TYPE aufk-ernam,
+         ktext TYPE aufk-ktext,
+         vaplz TYPE aufk-vaplz,
+         objnr TYPE aufk-objnr,
+         loekz TYPE aufk-loekz,
+         tplnr TYPE iloa-tplnr,     " über AFIH-ILOAN = ILOA-ILOAN, AFIH hat kein eigenes TPLNR
+       END OF ty_auf.
+
+TYPES: BEGIN OF ty_node,
+         root  TYPE iflot-tplnr,    " Platz, an dem der Auftrag hängt
+         tplnr TYPE iflot-tplnr,    " Platz selbst oder untergeordneter
+       END OF ty_node.
+
+TYPES: BEGIN OF ty_child,
+         tplnr TYPE iflot-tplnr,
+         tplma TYPE iflot-tplma,
+       END OF ty_child.
+
+TYPES: BEGIN OF ty_objek,
+         objek TYPE inob-objek,
+       END OF ty_objek.
+
+TYPES: BEGIN OF ty_inob,
+         cuobj TYPE inob-cuobj,
+         objek TYPE inob-objek,
+       END OF ty_inob.
+
+TYPES: BEGIN OF ty_cuobj,
+         objek TYPE kssk-objek,
+       END OF ty_cuobj.
+
+TYPES: BEGIN OF ty_ausp,
+         objek TYPE ausp-objek,
+         atflv TYPE ausp-atflv,
+         atwrt TYPE ausp-atwrt,
+       END OF ty_ausp.
+
+TYPES: BEGIN OF ty_len,
+         tplnr  TYPE iflot-tplnr,
+         laenge TYPE p LENGTH 15 DECIMALS 2,
+       END OF ty_len.
+
+TYPES: BEGIN OF ty_sum,
+         root   TYPE iflot-tplnr,
+         laenge TYPE p LENGTH 15 DECIMALS 2,
+         anz    TYPE i,
+       END OF ty_sum.
+
+TYPES: BEGIN OF ty_out,
+         tplnr   TYPE iloa-tplnr,
+         aufnr   TYPE aufk-aufnr,
+         vaplz   TYPE aufk-vaplz,
+         ernam   TYPE aufk-ernam,
+         ktext   TYPE aufk-ktext,
+         erdat   TYPE aufk-erdat,
+         ustat   TYPE bsvx-sttxt,
+         sysstat TYPE bsvx-sttxt,
+         anz     TYPE i,
+         laenge  TYPE p LENGTH 15 DECIMALS 2,
+         chkdat  TYPE toa02-ar_date,
+       END OF ty_out.
+
+TYPES: BEGIN OF ty_check,
+         object_id TYPE toa02-object_id,
+         ar_date   TYPE toa02-ar_date,
+       END OF ty_check.
+
+*----------------------------------------------------------------------*
+* Daten
+*----------------------------------------------------------------------*
+DATA: gt_auf   TYPE STANDARD TABLE OF ty_auf,
+      gs_auf   TYPE ty_auf,
+      gt_all   TYPE STANDARD TABLE OF ty_node,
+      gt_inob  TYPE STANDARD TABLE OF ty_inob,
+      gt_ausp  TYPE STANDARD TABLE OF ty_ausp,
+      gt_len   TYPE STANDARD TABLE OF ty_len,
+      gt_sum   TYPE STANDARD TABLE OF ty_sum,
+      gt_out   TYPE STANDARD TABLE OF ty_out,
+      gs_out   TYPE ty_out,
+      gt_check TYPE STANDARD TABLE OF ty_check,
+      gv_atinn TYPE cabn-atinn,
+      gv_clint TYPE klah-clint,
+      gv_cnt_all   TYPE i,       " Anzahl Knoten in der Platz-Hierarchie
+      gv_cnt_objek TYPE i,       " Anzahl distinkter Plätze
+      gv_cnt_inob  TYPE i,       " davon klassifiziert (IFLOT/Klassenart 003)
+      gv_cnt_kssk  TYPE i,       " davon in Klasse P_CLASS
+      gv_cnt_ausp  TYPE i,       " Merkmalswerte gefunden
+      gv_cnt_len   TYPE i,       " Plätze mit gültiger Länge
+      gv_cnt_auf   TYPE i.       " Anzahl selektierter Aufträge
+
+*----------------------------------------------------------------------*
+* Selektionsbild
+*----------------------------------------------------------------------*
+SELECT-OPTIONS: so_tplnr FOR iloa-tplnr,
+                so_aufnr FOR aufk-aufnr,
+                so_auart FOR aufk-auart,
+                so_erdat FOR aufk-erdat,
+                so_ernam FOR aufk-ernam,
+                so_vaplz FOR aufk-vaplz.
+
+PARAMETERS: p_class TYPE klah-class DEFAULT 'DL_ABSCHNITT',
+            p_atnam TYPE cabn-atnam DEFAULT 'LAENGE',
+            p_nolo  AS CHECKBOX DEFAULT 'X',
+            p_debug AS CHECKBOX DEFAULT ' ' MODIF ID dbg,
+            p_test  TYPE iflot-tplnr MODIF ID dbg.
+
+PARAMETERS: r_all    RADIOBUTTON GROUP g1 DEFAULT 'X',
+            r_tabg   RADIOBUTTON GROUP g1,
+            r_notabg RADIOBUTTON GROUP g1.
+
+*----------------------------------------------------------------------*
+* Selektionsbild anpassen
+*----------------------------------------------------------------------*
+AT SELECTION-SCREEN OUTPUT.
+
+  LOOP AT SCREEN.
+    IF screen-group1 = 'DBG'.
+      screen-active = 0.
+      MODIFY SCREEN.
+    ENDIF.
+  ENDLOOP.
+
+*----------------------------------------------------------------------*
+START-OF-SELECTION.
+  PERFORM select_orders.
+  PERFORM read_hierarchy.
+  PERFORM read_lengths.
+  PERFORM read_check_dates.
+
+  IF p_debug = 'X'.
+    PERFORM show_debug.
+  ELSE.
+    PERFORM build_output.
+    PERFORM show_alv.
+  ENDIF.
+
+*&---------------------------------------------------------------------*
+*&      Form  SELECT_ORDERS
+*&---------------------------------------------------------------------*
+FORM select_orders.
+
+  SELECT a~aufnr a~auart a~erdat a~ernam a~ktext a~vaplz a~objnr
+         a~loekz i~tplnr
+    INTO TABLE gt_auf
+    FROM aufk AS a
+    INNER JOIN afih AS f ON f~aufnr = a~aufnr
+    INNER JOIN iloa AS i ON i~iloan = f~iloan
+    WHERE a~aufnr IN so_aufnr
+      AND a~auart IN so_auart
+      AND a~erdat IN so_erdat
+      AND a~ernam IN so_ernam
+      AND a~vaplz IN so_vaplz
+      AND a~autyp = '30'
+      AND i~tplnr IN so_tplnr
+      AND i~tplnr <> space.
+
+  DESCRIBE TABLE gt_auf LINES gv_cnt_auf.
+
+  IF gt_auf IS INITIAL.
+    MESSAGE 'Keine Aufträge gefunden' TYPE 'S' DISPLAY LIKE 'W'.
+    STOP.
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  READ_HIERARCHY
+*&  Ebene für Ebene alle untergeordneten Plätze je Auftragsplatz
+*&---------------------------------------------------------------------*
+FORM read_hierarchy.
+
+  DATA: lt_front TYPE STANDARD TABLE OF ty_node,
+        lt_new   TYPE STANDARD TABLE OF ty_node,
+        lt_child TYPE STANDARD TABLE OF ty_child,
+        ls_node  TYPE ty_node,
+        ls_front TYPE ty_node,
+        ls_child TYPE ty_child.
+
+  LOOP AT gt_auf INTO gs_auf.
+    ls_node-root  = gs_auf-tplnr.
+    ls_node-tplnr = gs_auf-tplnr.
+    APPEND ls_node TO lt_front.
+  ENDLOOP.
+  SORT lt_front BY root tplnr.
+  DELETE ADJACENT DUPLICATES FROM lt_front COMPARING root tplnr.
+
+  gt_all = lt_front.
+
+  DO 30 TIMES.                                 " max. Hierarchietiefe
+    IF lt_front IS INITIAL.
+      EXIT.
+    ENDIF.
+
+    REFRESH lt_child.
+    SELECT tplnr tplma
+      FROM iflot
+      INTO TABLE lt_child
+      FOR ALL ENTRIES IN lt_front
+      WHERE tplma = lt_front-tplnr.
+
+    REFRESH lt_new.
+    LOOP AT lt_child INTO ls_child.
+      LOOP AT lt_front INTO ls_front WHERE tplnr = ls_child-tplma.
+        ls_node-root  = ls_front-root.
+        ls_node-tplnr = ls_child-tplnr.
+        APPEND ls_node TO lt_new.
+      ENDLOOP.
+    ENDLOOP.
+
+    lt_front = lt_new.
+    APPEND LINES OF lt_new TO gt_all.
+  ENDDO.
+
+  DESCRIBE TABLE gt_all LINES gv_cnt_all.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  READ_LENGTHS
+*&  Merkmal Länge je Platz aus Klassifizierung (INOB/KSSK/AUSP)
+*&---------------------------------------------------------------------*
+FORM read_lengths.
+
+  DATA: lt_objek TYPE STANDARD TABLE OF ty_objek,
+        ls_objek TYPE ty_objek,
+        lt_kssk  TYPE STANDARD TABLE OF ty_cuobj,
+        ls_ausp  TYPE ty_ausp,
+        ls_len   TYPE ty_len,
+        ls_node  TYPE ty_node,
+        ls_sum   TYPE ty_sum.
+
+* Merkmal (interner Name) -> ATINN
+  SELECT SINGLE atinn FROM cabn INTO gv_atinn
+    WHERE atnam = p_atnam.
+  IF sy-subrc <> 0.
+    MESSAGE 'Merkmal nicht gefunden (ATNAM in CABN pruefen, CT04)'
+            TYPE 'E'.
+  ENDIF.
+
+* Klasse -> CLINT
+  SELECT SINGLE clint FROM klah INTO gv_clint
+    WHERE klart = '003' AND class = p_class.
+  IF sy-subrc <> 0.
+    MESSAGE 'Klasse zur Klassenart 003 nicht gefunden' TYPE 'E'.
+  ENDIF.
+
+* Alle beteiligten Plätze (distinct)
+  LOOP AT gt_all INTO ls_node.
+    ls_objek-objek = ls_node-tplnr.
+    APPEND ls_objek TO lt_objek.
+  ENDLOOP.
+  SORT lt_objek BY objek.
+  DELETE ADJACENT DUPLICATES FROM lt_objek COMPARING objek.
+  DESCRIBE TABLE lt_objek LINES gv_cnt_objek.
+  gv_cnt_inob = gv_cnt_objek.       " INOB wird nicht mehr benoetigt
+
+  CHECK lt_objek IS NOT INITIAL.
+
+* Klassenzuordnung: OBJEK = technischer Platz (Klassenart 003)
+  SELECT objek
+    FROM kssk
+    INTO TABLE lt_kssk
+    FOR ALL ENTRIES IN lt_objek
+    WHERE objek = lt_objek-objek
+      AND mafid = 'O'
+      AND klart = '003'
+      AND clint = gv_clint.
+  DESCRIBE TABLE lt_kssk LINES gv_cnt_kssk.
+
+  CHECK lt_kssk IS NOT INITIAL.
+
+* Merkmalswerte (AUSP-OBJEK ist ebenfalls der Platz)
+  SELECT objek atflv atwrt
+    FROM ausp
+    INTO TABLE gt_ausp
+    FOR ALL ENTRIES IN lt_kssk
+    WHERE objek = lt_kssk-objek
+      AND atinn = gv_atinn
+      AND klart = '003'
+      AND mafid = 'O'.
+  DESCRIBE TABLE gt_ausp LINES gv_cnt_ausp.
+
+* Länge je technischem Platz (Merkmal ist zeichenartig -> ATWRT statt ATFLV)
+  LOOP AT gt_ausp INTO ls_ausp.
+    ls_len-tplnr = ls_ausp-objek.
+    PERFORM parse_laenge USING ls_ausp-atflv ls_ausp-atwrt
+                          CHANGING ls_len-laenge.
+    APPEND ls_len TO gt_len.
+  ENDLOOP.
+  SORT gt_len BY tplnr.
+  DESCRIBE TABLE gt_len LINES gv_cnt_len.
+
+* Summe je Auftragsplatz (Root)
+  LOOP AT gt_all INTO ls_node.
+    READ TABLE gt_len INTO ls_len
+         WITH KEY tplnr = ls_node-tplnr BINARY SEARCH.
+    IF sy-subrc = 0.
+      ls_sum-root   = ls_node-root.
+      ls_sum-laenge = ls_len-laenge.
+      ls_sum-anz    = 1.
+      COLLECT ls_sum INTO gt_sum.
+    ENDIF.
+  ENDLOOP.
+  SORT gt_sum BY root.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  READ_CHECK_DATES
+*&  Checklisten-Datum aus ArchiveLink TOA02.
+*&  Relevant sind PM-Auftrag (BUS2007) und ARGVIS-Checkliste (YMIACHECK).
+*&  Bei mehreren Checklisten je Auftrag wird das neueste AR_DATE verwendet.
+*&---------------------------------------------------------------------*
+FORM read_check_dates.
+
+  DATA: lt_check_raw TYPE STANDARD TABLE OF ty_check,
+        ls_check     TYPE ty_check,
+        ls_auf_check TYPE ty_auf,
+        lv_object_id TYPE toa02-object_id.
+
+  REFRESH gt_check.
+
+  CHECK gt_auf IS NOT INITIAL.
+
+* OBJECT_ID beginnt laut ArchiveLink-Zuordnung mit der internen Auftragsnummer.
+* Da weitere Zeichen möglich sind, werden die Treffer pro Auftrag gelesen.
+  LOOP AT gt_auf INTO ls_auf_check.
+    REFRESH lt_check_raw.
+    CLEAR lv_object_id.
+    lv_object_id = ls_auf_check-aufnr.
+
+    SELECT object_id ar_date
+      FROM toa02
+      INTO TABLE lt_check_raw
+      WHERE sap_object = 'BUS2007'
+        AND object_id LIKE lv_object_id
+        AND ar_object = 'YMIACHECK'.
+
+    SORT lt_check_raw BY ar_date DESCENDING.
+    READ TABLE lt_check_raw INTO ls_check INDEX 1.
+    IF sy-subrc = 0.
+      ls_check-object_id = ls_auf_check-aufnr.
+      APPEND ls_check TO gt_check.
+    ENDIF.
+  ENDLOOP.
+
+  SORT gt_check BY object_id.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  PARSE_LAENGE
+*&  Wandelt den AUSP-Wert in eine Zahl um: ATFLV wenn gepflegt (numerisches
+*&  Merkmal), sonst ATWRT (zeichenartiges Merkmal, Komma als Dezimaltrenner,
+*&  Punkt als Tausendertrenner wenn beide vorkommen). Unlesbare Werte -> 0.
+*&---------------------------------------------------------------------*
+FORM parse_laenge USING    pv_atflv TYPE ausp-atflv
+                            pv_atwrt TYPE ausp-atwrt
+                   CHANGING cv_laenge TYPE ty_len-laenge.
+
+  DATA: lv_text TYPE string.
+
+  CLEAR cv_laenge.
+
+  IF pv_atflv <> 0.
+    cv_laenge = pv_atflv.
+    EXIT.
+  ENDIF.
+
+  lv_text = pv_atwrt.
+  CONDENSE lv_text NO-GAPS.
+
+  IF lv_text IS INITIAL.
+    EXIT.
+  ENDIF.
+
+  IF lv_text CA ',' AND lv_text CA '.'.
+    REPLACE ALL OCCURRENCES OF '.' IN lv_text WITH ''.
+  ENDIF.
+  REPLACE ALL OCCURRENCES OF ',' IN lv_text WITH '.'.
+
+  IF lv_text CO '0123456789.-+'.
+    cv_laenge = lv_text.
+  ENDIF.
+
+ENDFORM.
+FORM build_output.
+
+  DATA: lv_line TYPE bsvx-sttxt,
+        lv_user TYPE bsvx-sttxt,
+        ls_sum  TYPE ty_sum,
+        ls_check TYPE ty_check.
+
+  LOOP AT gt_auf INTO gs_auf.
+
+    IF p_nolo = 'X' AND gs_auf-loekz = 'X'.
+      CONTINUE.
+    ENDIF.
+
+    CLEAR: lv_line, lv_user.
+    CALL FUNCTION 'STATUS_TEXT_EDIT'
+      EXPORTING
+        flg_user_stat = 'X'
+        objnr         = gs_auf-objnr
+        only_active   = 'X'
+        spras         = sy-langu
+      IMPORTING
+        line          = lv_line
+        user_line     = lv_user
+      EXCEPTIONS
+        OTHERS        = 1.
+
+    IF r_tabg = 'X' AND NOT lv_line CS 'TABG'.
+      CONTINUE.
+    ENDIF.
+    IF r_notabg = 'X' AND lv_line CS 'TABG'.
+      CONTINUE.
+    ENDIF.
+
+    CLEAR gs_out.
+    gs_out-tplnr   = gs_auf-tplnr.
+    gs_out-aufnr   = gs_auf-aufnr.
+    gs_out-vaplz   = gs_auf-vaplz.
+    gs_out-ernam   = gs_auf-ernam.
+    gs_out-ktext   = gs_auf-ktext.
+    gs_out-erdat   = gs_auf-erdat.
+    gs_out-ustat   = lv_user.
+    gs_out-sysstat = lv_line.
+
+    READ TABLE gt_check INTO ls_check
+         WITH KEY object_id = gs_auf-aufnr BINARY SEARCH.
+    IF sy-subrc = 0.
+      gs_out-chkdat = ls_check-ar_date.
+    ENDIF.
+
+    READ TABLE gt_sum INTO ls_sum
+         WITH KEY root = gs_auf-tplnr BINARY SEARCH.
+    IF sy-subrc = 0.
+      gs_out-laenge = ls_sum-laenge.
+      gs_out-anz    = ls_sum-anz.
+    ENDIF.
+
+    APPEND gs_out TO gt_out.
+  ENDLOOP.
+
+  IF gt_out IS INITIAL.
+    MESSAGE 'Keine Daten zur Auswahl' TYPE 'S' DISPLAY LIKE 'W'.
+    STOP.
+  ENDIF.
+
+  SORT gt_out BY tplnr aufnr.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  SHOW_DEBUG
+*&  Diagnose: zeigt, an welcher Stelle der Kette die Treffer wegbrechen
+*&---------------------------------------------------------------------*
+FORM show_debug.
+
+  TYPES: BEGIN OF ty_klah_raw,
+           klart TYPE klah-klart,
+           clint TYPE klah-clint,
+         END OF ty_klah_raw.
+
+  DATA: ls_node_dbg   TYPE ty_node,
+        lt_klah_raw   TYPE STANDARD TABLE OF ty_klah_raw,
+        ls_klah_raw   TYPE ty_klah_raw.
+
+  WRITE: / 'Diagnose Y_PM_DRL_LAENGEN'.
+  ULINE.
+  WRITE: / 'Anzahl selektierter Auftraege:'.
+  WRITE:   gv_cnt_auf.
+  WRITE: / 'Merkmal (P_ATNAM):', p_atnam.
+  WRITE: / 'ATINN dazu:'.
+  WRITE:   gv_atinn.
+  WRITE: / 'Klasse (P_CLASS):', p_class.
+  WRITE: / 'CLINT dazu:'.
+  WRITE:   gv_clint.
+  WRITE: / 'Hierarchie-Knoten gesamt (gt_all):'.
+  WRITE:   gv_cnt_all.
+  WRITE: / 'davon distinkte Plaetze:'.
+  WRITE:   gv_cnt_objek.
+  WRITE: / 'davon in Klasse P_CLASS (KSSK):'.
+  WRITE:   gv_cnt_kssk.
+  WRITE: / 'Merkmalswerte (AUSP) gefunden:'.
+  WRITE:   gv_cnt_ausp.
+  WRITE: / 'Plaetze mit gueltiger Laenge (gt_len):'.
+  WRITE:   gv_cnt_len.
+  ULINE.
+  IF gv_cnt_all = 0.
+    WRITE: / 'Fehler: Hierarchie liefert keine Plaetze (IFLOT-TPLMA pruefen).'.
+  ENDIF.
+  IF gv_cnt_objek = 0.
+    WRITE: / 'Fehler: Keine Plaetze in der Hierarchie vorhanden.'.
+  ENDIF.
+  IF gv_cnt_kssk = 0 AND gv_cnt_objek > 0.
+    WRITE: / 'Fehler: Keine Zuordnung zur Klasse', p_class, 'in KSSK (CLINT/KLART/MAFID pruefen).'.
+  ENDIF.
+  IF gv_cnt_ausp = 0 AND gv_cnt_kssk > 0.
+    WRITE: / 'Fehler: Keine Merkmalswerte in AUSP (ATINN/KLART/MAFID pruefen).'.
+  ENDIF.
+
+* Erste 10 Plaetze aus der Hierarchie (gt_all) zum Formatvergleich.
+  ULINE.
+  WRITE: / 'Beispiel: erste 10 Plaetze aus der Hierarchie (gt_all)'.
+  LOOP AT gt_all INTO ls_node_dbg TO 10.
+    WRITE: / 'ROOT:', ls_node_dbg-root, 'TPLNR:', ls_node_dbg-tplnr.
+  ENDLOOP.
+
+* Unter welchen Klassenarten existiert die Klasse P_CLASS ueberhaupt (KLAH)?
+  ULINE.
+  WRITE: / 'Klassenarten, unter denen Klasse', p_class, 'in KLAH existiert:'.
+  SELECT klart clint FROM klah INTO TABLE lt_klah_raw
+    WHERE class = p_class.
+  IF lt_klah_raw IS INITIAL.
+    WRITE: / 'Klasse', p_class, 'in KLAH ueberhaupt nicht gefunden.'.
+  ELSE.
+    LOOP AT lt_klah_raw INTO ls_klah_raw.
+      WRITE: / 'Klassenart:', ls_klah_raw-klart, 'CLINT:', ls_klah_raw-clint.
+    ENDLOOP.
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  SHOW_ALV
+*&---------------------------------------------------------------------*
+FORM show_alv.
+
+  DATA: lo_alv  TYPE REF TO cl_salv_table,
+        lo_cols TYPE REF TO cl_salv_columns_table,
+        lo_aggr TYPE REF TO cl_salv_aggregations,
+        lo_lay  TYPE REF TO cl_salv_layout,
+        ls_key  TYPE salv_s_layout_key,
+        lx      TYPE REF TO cx_root.
+
+  TRY.
+      cl_salv_table=>factory(
+        IMPORTING r_salv_table = lo_alv
+        CHANGING  t_table      = gt_out ).
+
+      lo_alv->get_functions( )->set_all( abap_true ).
+
+      lo_cols = lo_alv->get_columns( ).
+      lo_cols->set_optimize( abap_true ).
+
+      PERFORM set_col USING lo_cols 'USTAT'   'AnwStat'  'Anwenderstatus' 'Anwenderstatus'.
+      PERFORM set_col USING lo_cols 'SYSSTAT' 'SysStatus' 'Systemstatus'  'Systemstatus'.
+      PERFORM set_col USING lo_cols 'ANZ'     'Anz.Absch' 'Anz. Abschnitte' 'Anzahl Abschnitte mit Länge'.
+      PERFORM set_col USING lo_cols 'LAENGE'  'Prüfl.'  'gepr. Länge'  'geprüfte Gesamtlänge'.
+      PERFORM set_col USING lo_cols 'CHKDAT'  'Checkl.Dat' 'Datum Checkliste' 'Datum Checkliste'.
+
+      lo_aggr = lo_alv->get_aggregations( ).
+      lo_aggr->add_aggregation( columnname = 'LAENGE' ).
+
+      lo_lay = lo_alv->get_layout( ).
+      ls_key-report = sy-repid.
+      lo_lay->set_key( ls_key ).
+      lo_lay->set_save_restriction( if_salv_c_layout=>restrict_none ).
+
+      lo_alv->display( ).
+
+    CATCH cx_root INTO lx.
+      MESSAGE lx TYPE 'E'.
+  ENDTRY.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  SET_COL  (Spaltenüberschriften)
+*&---------------------------------------------------------------------*
+FORM set_col USING io_cols pv_name pv_s pv_m pv_l.
+
+  DATA: lo_cols TYPE REF TO cl_salv_columns_table,
+        lo_col  TYPE REF TO cl_salv_column_table,
+        lv_name TYPE lvc_fname,
+        lv_s    TYPE scrtext_s,
+        lv_m    TYPE scrtext_m,
+        lv_l    TYPE scrtext_l.
+
+  lo_cols = io_cols.
+  lv_name = pv_name.
+  lv_s    = pv_s.
+  lv_m    = pv_m.
+  lv_l    = pv_l.
+
+  TRY.
+      lo_col ?= lo_cols->get_column( lv_name ).
+      lo_col->set_short_text( lv_s ).
+      lo_col->set_medium_text( lv_m ).
+      lo_col->set_long_text( lv_l ).
+    CATCH cx_salv_not_found.
+  ENDTRY.
+
+ENDFORM.
