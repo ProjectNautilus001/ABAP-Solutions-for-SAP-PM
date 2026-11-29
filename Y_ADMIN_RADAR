@@ -1,0 +1,457 @@
+
+REPORT z_admin_radar.
+
+*-----------------------------------------------------------------------
+* Z_ADMIN_RADAR – Admin-Cockpit (kompatibel, konservative Syntax)
+* - Abgebrochene Jobs (TBTCO)
+* - ST22-Dumps (SNAP) – robust (PROGNAME/CPROG, optional TCODE)
+* - Gesperrte Benutzer (USR02) – ABAP-Filter auf UFLAG >= 64
+* - CSV-Export (App-Server), Query-Export (LIST_TO_ASCI)
+* - Mail per SO_NEW_DOCUMENT_SEND_API1 (kein CL_BCS)
+*-----------------------------------------------------------------------
+
+TYPE-POOLS abap.  "Für ABAPLIST (LIST_FROM_MEMORY/LIST_TO_ASCI)
+
+*-----------------------------*
+* Selektion
+*-----------------------------*
+PARAMETERS: p_days  TYPE i DEFAULT 1 OBLIGATORY,         "Zeitraum rückwärts in Tagen
+            p_repid TYPE sy-repid,                       "Optional: Report/Query
+            p_var   TYPE c LENGTH 14,                    "Variante (char, robust)
+            p_dir   TYPE rlgrap-filename,                "App-Server-Verzeichnis
+            p_send  TYPE c LENGTH 1 DEFAULT ' ',         "Mail senden: 'X' oder ' '
+            p_to    TYPE adr6-smtp_addr DEFAULT 'sap-admin@hansewasser.de'.
+
+" Hilfsvariable für SELECT-OPTIONS (kein DDIC-Feld)
+DATA gv_jobname TYPE c LENGTH 32.
+SELECT-OPTIONS: s_job FOR gv_jobname NO INTERVALS.
+
+*-----------------------------*
+* Typen
+*-----------------------------*
+TYPES: BEGIN OF ty_job,
+         jobname  TYPE c LENGTH 32,
+         jobcount TYPE tbtco-jobcount,   "DDIC-konform
+         status   TYPE c LENGTH 1,
+         enddate  TYPE dats,
+         endtime  TYPE tims,
+       END OF ty_job.
+
+TYPES: BEGIN OF ty_dump,
+         datum TYPE dats,
+         zeit  TYPE tims,
+         prog  TYPE c LENGTH 40,
+         uname TYPE c LENGTH 12,
+         tcode TYPE c LENGTH 20,
+       END OF ty_dump.
+
+" UFLAG zeichenartig, damit CONCATENATE sauber funktioniert
+TYPES: BEGIN OF ty_usr,
+         bname TYPE c LENGTH 12,
+         uflag TYPE c LENGTH 10,
+         trdat TYPE dats,
+         ltime TYPE tims,
+       END OF ty_usr.
+
+" Selektionsstruktur für USR02 (DDIC-konform)
+TYPES: BEGIN OF ty_usr02_sel,
+         bname TYPE usr02-bname,
+         uflag TYPE usr02-uflag,
+         trdat TYPE usr02-trdat,
+         ltime TYPE usr02-ltime,
+       END OF ty_usr02_sel.
+
+*-----------------------------*
+* Daten
+*-----------------------------*
+DATA: gt_jobs   TYPE STANDARD TABLE OF ty_job,
+      gt_dumps  TYPE STANDARD TABLE OF ty_dump,
+      gt_users  TYPE STANDARD TABLE OF ty_usr.
+
+DATA gv_from_date TYPE sy-datum.
+DATA gv_from_time TYPE sy-uzeit.
+
+*-----------------------------*
+* Hilfsroutinen
+*-----------------------------*
+FORM calc_range.
+  DATA l_days TYPE i.
+  l_days = p_days.
+  IF l_days LE 0.
+    l_days = 1.
+  ENDIF.
+  gv_from_date = sy-datum - l_days.
+  gv_from_time = sy-uzeit.
+ENDFORM.
+
+FORM get_jobs.
+  " Abgebrochene Jobs (Status 'A') seit gv_from_date
+  IF s_job IS INITIAL.
+    SELECT jobname, jobcount, status, enddate, endtime
+      FROM tbtco
+      INTO TABLE @gt_jobs
+      WHERE status = 'A'
+        AND enddate >= @gv_from_date.
+  ELSE.
+    SELECT jobname, jobcount, status, enddate, endtime
+      FROM tbtco
+      INTO TABLE @gt_jobs
+      WHERE status = 'A'
+        AND enddate >= @gv_from_date
+        AND jobname IN @s_job.
+  ENDIF.
+ENDFORM.
+
+FORM get_dumps.
+  " ST22-Dumps (SNAP) – robustes Mapping (PROGNAME/CPROG, optional TCODE)
+  DATA: lt_raw TYPE STANDARD TABLE OF snap,
+        ls_raw TYPE snap,
+        ls_out TYPE ty_dump.
+  FIELD-SYMBOLS: <f> TYPE any.
+
+  SELECT *
+    FROM snap
+    INTO TABLE @lt_raw
+    WHERE datum >= @gv_from_date.
+
+  LOOP AT lt_raw INTO ls_raw.
+    CLEAR ls_out.
+    ls_out-datum = ls_raw-datum.
+    ls_out-zeit  = ls_raw-uzeit.
+    ls_out-uname = ls_raw-uname.
+
+    " Programmname: erst PROGNAME, sonst CPROG
+    ASSIGN COMPONENT 'PROGNAME' OF STRUCTURE ls_raw TO <f>.
+    IF sy-subrc = 0.
+      ls_out-prog = <f>.
+    ELSE.
+      ASSIGN COMPONENT 'CPROG' OF STRUCTURE ls_raw TO <f>.
+      IF sy-subrc = 0.
+        ls_out-prog = <f>.
+      ENDIF.
+    ENDIF.
+
+    " Transaktion (optional)
+    ASSIGN COMPONENT 'TCODE' OF STRUCTURE ls_raw TO <f>.
+    IF sy-subrc = 0.
+      ls_out-tcode = <f>.
+    ENDIF.
+
+    APPEND ls_out TO gt_dumps.
+  ENDLOOP.
+ENDFORM.
+
+FORM get_locked_users.
+  " Gesperrte Benutzer – ABAP-Filter auf UFLAG >= 64 (vermeidet WHERE-Typkonflikte)
+  DATA: lt_all      TYPE STANDARD TABLE OF ty_usr02_sel,
+        ls_all      TYPE ty_usr02_sel,
+        ls_usr      TYPE ty_usr,
+        lv_uflag_i  TYPE i,
+        lv_uflag_c  TYPE c LENGTH 10.
+
+  SELECT bname, uflag, trdat, ltime
+    FROM usr02
+    INTO TABLE @lt_all.
+
+  LOOP AT lt_all INTO ls_all.
+    CLEAR lv_uflag_i.
+    lv_uflag_i = ls_all-uflag.  " numerisch bewerten
+    IF lv_uflag_i GE 64.
+      CLEAR ls_usr.
+      ls_usr-bname = ls_all-bname.
+      CLEAR lv_uflag_c.
+      WRITE ls_all-uflag TO lv_uflag_c.
+      ls_usr-uflag = lv_uflag_c.
+      ls_usr-trdat = ls_all-trdat.
+      ls_usr-ltime = ls_all-ltime.
+      APPEND ls_usr TO gt_users.
+    ENDIF.
+  ENDLOOP.
+ENDFORM.
+
+*-----------------------------------------------------------------------
+* CSV-Schreiber (konservative Syntax)
+*-----------------------------------------------------------------------
+FORM write_csv_jobs USING iv_path TYPE rlgrap-filename.
+  DATA lv_file TYPE string.
+  DATA lv_line TYPE c LENGTH 255.
+  DATA lv_msg  TYPE c LENGTH 255.
+  DATA ls_job  TYPE ty_job.
+
+  lv_file = iv_path.
+  OPEN DATASET lv_file FOR OUTPUT IN TEXT MODE ENCODING DEFAULT.
+  IF sy-subrc <> 0.
+    CONCATENATE 'Kann Datei nicht öffnen: ' lv_file INTO lv_msg.
+    MESSAGE e398(00) WITH lv_msg.
+    RETURN.
+  ENDIF.
+
+  " Header
+  lv_line = 'JOBNAME;JOBCOUNT;STATUS;ENDDATE;ENDTIME'.
+  TRANSFER lv_line TO lv_file.
+
+  LOOP AT gt_jobs INTO ls_job.
+    CLEAR lv_line.
+    CONCATENATE ls_job-jobname ';' ls_job-jobcount ';' ls_job-status ';'
+                ls_job-enddate  ';' ls_job-endtime
+           INTO lv_line.
+    TRANSFER lv_line TO lv_file.
+  ENDLOOP.
+
+  CLOSE DATASET lv_file.
+ENDFORM.
+
+FORM write_csv_dumps USING iv_path TYPE rlgrap-filename.
+  DATA lv_file TYPE string.
+  DATA lv_line TYPE c LENGTH 255.
+  DATA lv_msg  TYPE c LENGTH 255.
+  DATA ls_dump TYPE ty_dump.
+
+  lv_file = iv_path.
+  OPEN DATASET lv_file FOR OUTPUT IN TEXT MODE ENCODING DEFAULT.
+  IF sy-subrc <> 0.
+    CONCATENATE 'Kann Datei nicht öffnen: ' lv_file INTO lv_msg.
+    MESSAGE e398(00) WITH lv_msg.
+    RETURN.
+  ENDIF.
+
+  " Header
+  lv_line = 'DATUM;ZEIT;PROG;UNAME;TCODE'.
+  TRANSFER lv_line TO lv_file.
+
+  LOOP AT gt_dumps INTO ls_dump.
+    CLEAR lv_line.
+    CONCATENATE ls_dump-datum ';' ls_dump-zeit ';' ls_dump-prog ';'
+                ls_dump-uname ';' ls_dump-tcode
+           INTO lv_line.
+    TRANSFER lv_line TO lv_file.
+  ENDLOOP.
+
+  CLOSE DATASET lv_file.
+ENDFORM.
+
+FORM write_csv_users USING iv_path TYPE rlgrap-filename.
+  DATA lv_file TYPE string.
+  DATA lv_line TYPE c LENGTH 255.
+  DATA lv_msg  TYPE c LENGTH 255.
+  DATA ls_usr  TYPE ty_usr.
+
+  lv_file = iv_path.
+  OPEN DATASET lv_file FOR OUTPUT IN TEXT MODE ENCODING DEFAULT.
+  IF sy-subrc <> 0.
+    CONCATENATE 'Kann Datei nicht öffnen: ' lv_file INTO lv_msg.
+    MESSAGE e398(00) WITH lv_msg.
+    RETURN.
+  ENDIF.
+
+  " Header
+  lv_line = 'BNAME;UFLAG;TRDAT;LTIME'.
+  TRANSFER lv_line TO lv_file.
+
+  LOOP AT gt_users INTO ls_usr.
+    CLEAR lv_line.
+    CONCATENATE ls_usr-bname ';' ls_usr-uflag ';' ls_usr-trdat ';' ls_usr-ltime INTO lv_line.
+    TRANSFER lv_line TO lv_file.
+  ENDLOOP.
+
+  CLOSE DATASET lv_file.
+ENDFORM.
+
+*-----------------------------------------------------------------------
+* Mailversand (SO_NEW_DOCUMENT_SEND_API1, ohne OO)
+*-----------------------------------------------------------------------
+FORM send_mail.
+  CHECK p_send = 'X'.
+
+  DATA lv_jobs      TYPE i.
+  DATA lv_dumps     TYPE i.
+  DATA lv_users     TYPE i.
+  DATA lv_jobs_c    TYPE c LENGTH 10.
+  DATA lv_dumps_c   TYPE c LENGTH 10.
+  DATA lv_users_c   TYPE c LENGTH 10.
+  DATA lv_subj      TYPE so_obj_des.
+  DATA doc_data     TYPE sodocchgi1.
+  DATA receivers    TYPE STANDARD TABLE OF somlreci1.
+  DATA receiver     TYPE somlreci1.
+  DATA contents_txt TYPE STANDARD TABLE OF solisti1.
+  DATA line_txt     TYPE solisti1.
+  DATA packing_list TYPE STANDARD TABLE OF sopcklsti1.
+  DATA pack_entry   TYPE sopcklsti1.
+
+  DESCRIBE TABLE gt_jobs  LINES lv_jobs.
+  DESCRIBE TABLE gt_dumps LINES lv_dumps.
+  DESCRIBE TABLE gt_users LINES lv_users.
+  WRITE lv_jobs  TO lv_jobs_c.
+  WRITE lv_dumps TO lv_dumps_c.
+  WRITE lv_users TO lv_users_c.
+
+  CONCATENATE 'Z_ADMIN_RADAR' sy-sysid sy-mandt sy-datum sy-uzeit INTO lv_subj SEPARATED BY ' '.
+  doc_data-obj_name  = 'Z_ADMIN_RADAR'.
+  doc_data-obj_descr = lv_subj.
+  doc_data-obj_langu = sy-langu.
+
+  " Body (Text)
+  line_txt = 'Admin Radar – Zusammenfassung:'.
+  APPEND line_txt TO contents_txt.
+
+  CLEAR line_txt.
+  CONCATENATE 'Abgebrochene Jobs: ' lv_jobs_c INTO line_txt.
+  APPEND line_txt TO contents_txt.
+
+  CLEAR line_txt.
+  CONCATENATE 'Dumps: ' lv_dumps_c INTO line_txt.
+  APPEND line_txt TO contents_txt.
+
+  CLEAR line_txt.
+  CONCATENATE 'Gesperrte Benutzer: ' lv_users_c INTO line_txt.
+  APPEND line_txt TO contents_txt.
+
+  " Packing für Text
+  CLEAR pack_entry.
+  pack_entry-head_start = 1.
+  pack_entry-head_num   = 0.
+  pack_entry-body_start = 1.
+  DESCRIBE TABLE contents_txt LINES pack_entry-body_num.
+  pack_entry-doc_type   = 'RAW'.
+  APPEND pack_entry TO packing_list.
+
+  " Empfänger – nur notwendige Felder setzen (kein NOTIF_* in alten Releases)
+  CLEAR receiver.
+  receiver-receiver  = p_to.
+  receiver-rec_type  = 'U'.
+  receiver-com_type  = 'INT'.
+  APPEND receiver TO receivers.
+
+
+  CALL FUNCTION 'SO_DOCUMENT_SEND_API1'
+    EXPORTING
+      document_data              = doc_data
+      put_in_outbox              = 'X'
+      commit_work                = 'X'
+    TABLES
+      packing_list               = packing_list
+      contents_txt               = contents_txt
+      receivers                  = receivers
+    EXCEPTIONS
+      too_many_receivers         = 1
+      document_not_sent          = 2
+      document_type_not_exist    = 3
+      operation_no_authorization = 4
+      parameter_error            = 5
+      x_error                    = 6
+      enqueue_error              = 7
+      OTHERS                     = 8.
+
+ENDFORM.
+
+*-----------------------------------------------------------------------
+* Query/Report ausführen und Liste exportieren (LIST_TO_ASCI)
+*-----------------------------------------------------------------------
+FORM run_query_and_export.
+  CHECK p_repid IS NOT INITIAL AND p_var IS NOT INITIAL AND p_dir IS NOT INITIAL.
+
+  DATA lt_listobj TYPE STANDARD TABLE OF abaplist.
+  DATA lt_asci    TYPE STANDARD TABLE OF soli.
+  DATA ls_asci    TYPE soli.
+  DATA lv_file    TYPE rlgrap-filename.
+  DATA lv_sep     TYPE c LENGTH 1.
+  DATA lv_name    TYPE c LENGTH 40.
+  DATA lv_msg     TYPE c LENGTH 255.
+
+  " Ausführen und Liste in Speicher
+  SUBMIT (p_repid)
+    VIA SELECTION-SCREEN
+    USING SELECTION-SET p_var
+    EXPORTING LIST TO MEMORY
+    AND RETURN.
+
+  CALL FUNCTION 'LIST_FROM_MEMORY'
+    TABLES
+      listobject = lt_listobj
+    EXCEPTIONS
+      not_found  = 1
+      OTHERS     = 2.
+  IF sy-subrc <> 0 OR lt_listobj IS INITIAL.
+    lv_msg = 'LIST_FROM_MEMORY: Keine Liste gefunden'.
+    MESSAGE e398(00) WITH lv_msg.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'LIST_TO_ASCI'
+    TABLES
+      listasci   = lt_asci
+      listobject = lt_listobj
+    EXCEPTIONS
+      empty_list         = 1
+      list_index_invalid = 2
+      OTHERS             = 3.
+  IF sy-subrc <> 0.
+    lv_msg = 'LIST_TO_ASCI: Konvertierung fehlgeschlagen'.
+    MESSAGE e398(00) WITH lv_msg.
+    RETURN.
+  ENDIF.
+
+  " Ziel-Dateiname
+  lv_sep = '/'.
+  IF p_dir CP '*\'.
+    lv_sep = '\'.
+  ENDIF.
+  CONCATENATE 'query_export_' sy-datum '_' sy-uzeit '.txt' INTO lv_name.
+  CONCATENATE p_dir lv_sep lv_name INTO lv_file.
+
+  " Schreiben
+  OPEN DATASET lv_file FOR OUTPUT IN TEXT MODE ENCODING DEFAULT.
+  IF sy-subrc <> 0.
+    CONCATENATE 'Kann Datei nicht öffnen: ' lv_file INTO lv_msg.
+    MESSAGE e398(00) WITH lv_msg.
+    RETURN.
+  ENDIF.
+
+  LOOP AT lt_asci INTO ls_asci.
+    TRANSFER ls_asci-line TO lv_file.
+  ENDLOOP.
+
+  CLOSE DATASET lv_file.
+ENDFORM.
+
+*-----------------------------------------------------------------------
+* Hauptlogik
+*-----------------------------------------------------------------------
+START-OF-SELECTION.
+  PERFORM calc_range.
+  PERFORM get_jobs.
+  PERFORM get_dumps.
+  PERFORM get_locked_users.
+
+  " Optional: Query/Report laufen lassen und exportieren
+  IF p_repid IS NOT INITIAL AND p_var IS NOT INITIAL AND p_dir IS NOT INITIAL.
+    PERFORM run_query_and_export.
+  ENDIF.
+
+  " CSV-Exporte (falls Verzeichnis übergeben)
+  IF p_dir IS NOT INITIAL.
+    DATA lv_sep   TYPE c LENGTH 1.
+    DATA lv_jobs  TYPE rlgrap-filename.
+    DATA lv_dumps TYPE rlgrap-filename.
+    DATA lv_users TYPE rlgrap-filename.
+
+    lv_sep = '/'.
+    IF p_dir CP '*\'.
+      lv_sep = '\'.
+    ENDIF.
+
+    CONCATENATE p_dir lv_sep 'jobs.csv'  INTO lv_jobs.
+    CONCATENATE p_dir lv_sep 'dumps.csv' INTO lv_dumps.
+    CONCATENATE p_dir lv_sep 'users.csv' INTO lv_users.
+
+    PERFORM write_csv_jobs  USING lv_jobs.
+    PERFORM write_csv_dumps USING lv_dumps.
+    PERFORM write_csv_users USING lv_users.
+  ENDIF.
+
+  " Optional: Mail
+  IF p_send = 'X'.
+    PERFORM send_mail.
+  ENDIF.
+
+END-OF-SELECTION.
