@@ -1,0 +1,97 @@
+*&---------------------------------------------------------------------*
+*& Report Y_PM_VARIANTEN_GLOBAL_SETZEN
+*&---------------------------------------------------------------------*
+*& Setzt Layoutvarianten aus User Namensräumen --> Global
+*&
+*& Als referenz vorab in Table LTDX die entsprechende Variante, Handle
+*& und logische Gruppe auslesen.
+*&---------------------------------------------------------------------*
+*&
+*&
+*& Author     : Student, Christian
+*& date       : 29.10.2026
+*& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
+*&              Sonstiges/others  ( )                  Modulpool   ( )
+*&
+*----------------------------------------------------------------------*
+* Änderungshistorie                                                    *
+* Datum      Benutzer:                  Grund                          *
+* ---------- ----------------- --------------------------------------- *
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+REPORT Y_PM_VARIANTEN_GLOBAL_SETZEN.
+
+TABLES: ltdx, ltdxt.
+
+PARAMETERS: p_rep  TYPE ltdx-report    DEFAULT 'RKAEP000' OBLIGATORY,
+            p_hdl  TYPE ltdx-handle    DEFAULT 'COAC',
+            p_lgrp TYPE ltdx-log_group DEFAULT 'OR',
+            p_user TYPE ltdx-username  DEFAULT 'TROIDLC' OBLIGATORY,
+            p_var  TYPE ltdx-variant   OBLIGATORY,
+            p_nvar TYPE ltdx-variant   OBLIGATORY,
+            p_test AS CHECKBOX DEFAULT 'X'.
+
+DATA: lt_ltdx  TYPE STANDARD TABLE OF ltdx,
+      ls_ltdx  TYPE ltdx,
+      lt_ltdxt TYPE STANDARD TABLE OF ltdxt,
+      ls_ltdxt TYPE ltdxt.
+
+START-OF-SELECTION.
+
+* Quelle lesen (alle SRTF2-Segmente)
+  SELECT * FROM ltdx INTO TABLE lt_ltdx
+    WHERE relid     = 'LT'
+      AND report    = p_rep
+      AND handle    = p_hdl
+      AND log_group = p_lgrp
+      AND username  = p_user
+      AND variant   = p_var.
+  IF lt_ltdx IS INITIAL.
+    WRITE: / 'Quell-Layout nicht gefunden.'.
+    RETURN.
+  ENDIF.
+
+* Ziel darf noch nicht existieren
+  SELECT SINGLE * FROM ltdx INTO ls_ltdx
+    WHERE relid     = 'LT'
+      AND report    = p_rep
+      AND handle    = p_hdl
+      AND log_group = p_lgrp
+      AND username  = space
+      AND variant   = p_nvar.
+  IF sy-subrc = 0.
+    WRITE: / 'Globales Layout existiert bereits:', p_nvar.
+    RETURN.
+  ENDIF.
+
+* Texte lesen
+  SELECT * FROM ltdxt INTO TABLE lt_ltdxt
+    WHERE report    = p_rep
+      AND handle    = p_hdl
+      AND log_group = p_lgrp
+      AND username  = p_user
+      AND variant   = p_var.
+
+* Zielschlüssel setzen
+  LOOP AT lt_ltdx INTO ls_ltdx.
+    CLEAR ls_ltdx-username.
+    ls_ltdx-variant = p_nvar.
+    MODIFY lt_ltdx FROM ls_ltdx.
+  ENDLOOP.
+  LOOP AT lt_ltdxt INTO ls_ltdxt.
+    CLEAR ls_ltdxt-username.
+    ls_ltdxt-variant = p_nvar.
+    MODIFY lt_ltdxt FROM ls_ltdxt.
+  ENDLOOP.
+
+  WRITE: / 'Segmente LTDX :', lines( lt_ltdx ),
+         / 'Texte LTDXT   :', lines( lt_ltdxt ).
+
+  IF p_test = abap_false.
+    INSERT ltdx  FROM TABLE lt_ltdx.
+    INSERT ltdxt FROM TABLE lt_ltdxt.
+    COMMIT WORK.
+    WRITE: / 'Kopiert als globales Layout:', p_nvar.
+  ELSE.
+    WRITE: / 'Testlauf, nichts geschrieben.'.
+  ENDIF.
