@@ -1,0 +1,1409 @@
+*&---------------------------------------------------------------------*
+*& Report  Y_MIG_HNW
+*&
+*&---------------------------------------------------------------------*
+*& Aenderungen:
+*& 30.10.2026  Christian  Erweiterung der Ausgabeliste um zwei Spalten
+*&                        hinter der letzten Spalte:
+*&                        - YY_NWNR   Entsorgungsnachweis (/WATP/TARBNW-NWNR,
+*&                          Zugriff ueber EWA_WA_WEIGHPROC-/WATP/NWINTNR)
+*&                        - YY_NOTENR Begleitscheinnr.
+*&                          (EWA_WA_WEIGHPROC-/WATP/NOTENR)
+*&                        Struktur YWUR_BETRIEBSDATEN um beide Felder
+*&                        erweitert, Textsymbole I30/I31 fuer CSV-Export.
+*& 02.11.2026  Christian  Entsorgungsnachweis und Begleitscheinnr. werden auf
+*&                        die zugehoerige Eingangszeile (gleicher Entsorgungs-
+*&                        auftrag und gleiche Auftragsposition) gespiegelt.
+*&---------------------------------------------------------------------*
+REPORT YEWA_BERICHT_BETRIEBSDATEN .
+
+TABLES: YWUR_ORDER_WEIGH,
+        EWA_ORDER_HEAD,
+        EWA_ORDER_OBJECT,
+        EWA_ORDER_WEIGH,
+        EWA_EL_SAMPLE,
+        EWA_EL_SAMPLEPAR,
+        TESERVICETYPET,
+        /WATP/TAVVCATHT,
+        /WATP/TSRCPLID,
+        ADRC,
+        IFLOTX,
+        VBAK,
+        MAKT,
+        EWAROUTE,
+        KNA1,
+        LFA1,
+        EWA_EL_WDPLANT,
+        EWA_WA_WEIGHPROC,
+        YTVBAKQUANTS,
+        EKKO,
+        EKBE,
+        EKPO,
+        VBRK,
+        VBRP,
+        AUFK,
+        TEWA_EL_003,
+        /WATP/TWDPLANTID,
+        YWUR_BETRIEBSDATEN,
+        VBKD.
+
+
+CLASS LCL_HANDLE_EVENTS DEFINITION.
+
+  PUBLIC SECTION.
+
+    METHODS:
+      ON_DOUBLE_CLICK FOR EVENT DOUBLE_CLICK OF CL_SALV_EVENTS_TABLE
+        IMPORTING ROW COLUMN.
+
+ENDCLASS.
+
+CLASS LCL_HANDLE_EVENTS IMPLEMENTATION.
+
+  METHOD ON_DOUBLE_CLICK.
+    PERFORM ON_DOUBLE_CLICK USING ROW COLUMN.
+
+  ENDMETHOD.
+ENDCLASS.
+
+
+TYPES: BEGIN OF T_PROBEN,
+         SAMPLEPARAMNR    TYPE  EWAEL_SAMPLEPARAMETERNR,
+         SAMPLEPARAMVALUE TYPE  EWAEL_SAMPLEPARAMVALUE,
+         SAMPLEPARAMUNIT  TYPE  EWAEL_SAMPLEPARAMUNIT,
+       END OF T_PROBEN,
+
+       BEGIN OF T_VBAK,
+         VBELN TYPE VBELN,
+         VKORG TYPE VKORG,
+         AUART TYPE AUART,
+       END OF T_VBAK.
+
+
+DATA:
+  ALV              TYPE REF TO CL_SALV_TABLE,
+  MESSAGE          TYPE REF TO CX_SALV_MSG,
+  S_LAYOUT         TYPE SALV_S_LAYOUT,
+  LAYOUT_KEY       TYPE SALV_S_LAYOUT_KEY,
+  LAYOUT_SETTING   TYPE REF TO CL_SALV_LAYOUT,
+  COLUMNS          TYPE REF TO CL_SALV_COLUMNS_TABLE, "cl_salv_columns_list, ",
+  COLUMN           TYPE REF TO CL_SALV_COLUMN,  "cl_salv_column_table,
+
+  GR_COLUMNS       TYPE REF TO CL_SALV_COLUMNS_LIST,
+  GR_COLUMN        TYPE REF TO CL_SALV_COLUMN_TABLE,
+  GR_EVENTS        TYPE REF TO CL_SALV_EVENTS_TABLE,
+
+  DISPLAY_SETTINGS TYPE REF TO CL_SALV_DISPLAY_SETTINGS,
+  NOT_FOUND        TYPE REF TO CX_SALV_NOT_FOUND,
+  LT_COLUMD_LIST   TYPE REF TO SALV_T_COLUMN_REF,
+  LT_LIST_STRUC    TYPE TABLE OF RSTRUCINFO,
+  LS_LIST_STRUC    TYPE RSTRUCINFO,
+  LT_VBAK          TYPE TABLE OF T_VBAK,
+  LS_VBAK          TYPE T_VBAK,
+  LS_EKBE          TYPE EKBE,
+  LV_IND(1)        TYPE N,
+  LV_NAME          TYPE SCRTEXT_M,
+  LV_FIELD         TYPE LVC_FNAME,
+  LV_PROBE         TYPE EWAEL_SAMPLENR,
+  LV_FIELDNAME     TYPE STRING,
+  S_VARIANT        TYPE DISVARIANT,
+  LV_GD_EXITS      TYPE ABAP_BOOL,
+  LV_FILE(255)     TYPE C,
+  XLINE            TYPE X,
+  I_PROBEN         TYPE TABLE OF T_PROBEN,
+  S_PROBE          TYPE T_PROBEN,
+  I_OUT            TYPE TABLE OF YWUR_BETRIEBSDATEN,
+  S_OUT            TYPE YWUR_BETRIEBSDATEN,
+  S_VBCO6          TYPE VBCO6,
+  I_VBFA           TYPE TABLE OF VBFA,
+  I_VBFA_L         TYPE TABLE OF VBFA,
+  I_VBAP           TYPE TABLE OF VBAP,
+  LS_VBAP          TYPE VBAP,
+  LS_VBFA          TYPE VBFA,
+  LS_VBFA_L        TYPE VBFA,
+  LV_VBTYP         TYPE VBTYP,
+  LV_AUFNR         TYPE VBELN,
+  LV_VBELN         TYPE VBELN,
+  LV_POSNR         TYPE POSNR,
+  T_FILE           LIKE TABLE OF XLINE WITH HEADER LINE,
+  GR_FUNCT         TYPE REF TO CL_SALV_FUNCTIONS,
+  LV_ERROR         TYPE ABAP_BOOL,
+  LT_RETURN        TYPE TABLE OF  BAPIRET2,
+  S_RETURN         TYPE BAPIRET2,
+  LV_SUCCESFUL     TYPE ABAP_BOOL,
+  LV_TEXT_S        TYPE SCRTEXT_S,
+  LV_TEXT_M        TYPE SCRTEXT_M,
+  LV_TEXT_L        TYPE SCRTEXT_L,
+
+  GO_EVENTS        TYPE REF TO LCL_HANDLE_EVENTS.
+
+CONSTANTS: CON_EUR    TYPE WAERS    VALUE 'EUR',
+           CON_CSV(4) TYPE C        VALUE '.csv',
+           CON_SEP(1) TYPE C        VALUE ';',
+           CON_SPACE  TYPE C        VALUE ' '.
+
+SELECTION-SCREEN BEGIN OF BLOCK A1 WITH FRAME TITLE TEXT-002.
+
+SELECT-OPTIONS:
+      S_ORDER      FOR  YWUR_ORDER_WEIGH-ORDERNR,
+      S_ORDDAT     FOR  YWUR_ORDER_WEIGH-ORDER_DATE,
+      S_ROUTE      FOR  YWUR_ORDER_WEIGH-ROUTE,
+      S_ERDAT      FOR  YWUR_ORDER_WEIGH-ERDAT,
+      S_ERNAM      FOR  YWUR_ORDER_WEIGH-ERNAM,
+      S_AEDAT      FOR  YWUR_ORDER_WEIGH-AEDAT,
+      S_AENAM      FOR  YWUR_ORDER_WEIGH-AENAM,
+      S_ORDLAU     FOR  YWUR_ORDER_WEIGH-ORDER_LAUFNR,
+      S_ACTUAL     FOR  YWUR_ORDER_WEIGH-ACTUAL_DATE,
+      S_WASTTY     FOR  YWUR_ORDER_WEIGH-WASTE_TYPE,
+      S_SERVTY     FOR  YWUR_ORDER_WEIGH-SERVICE_TYPE,
+      S_WDWKNR     FOR  YWUR_ORDER_WEIGH-WDPLANTNR,
+      S_WASWRK     FOR  YWUR_ORDER_WEIGH-WASTE_WERKS,
+
+      S_SDAUFN     FOR  YWUR_ORDER_WEIGH-SDAUFNR,
+      S_VKORG      FOR  VBAK-VKORG,
+      S_AUART      FOR  VBAK-AUART,
+      S_AUFNR      FOR  AUFK-AUFNR,
+      S_KTEXT      FOR  AUFK-KTEXT,
+      S_KUNNR      FOR  YWUR_ORDER_WEIGH-KUNNR,
+      S_POBJNR     FOR  YWUR_ORDER_WEIGH-POBJNR,
+      S_AVVCOD     FOR  YWUR_ORDER_WEIGH-AVVCODE_ORDER,
+      S_DPLANT     FOR  YWUR_ORDER_WEIGH-/WATP/WDPLANT_F,
+      S_EXT_ID     FOR  YWUR_ORDER_WEIGH-EXT_ID,
+      S_LICENS     FOR  YWUR_ORDER_WEIGH-LICENSE_NUM,
+      S_NETGEW     FOR  YWUR_ORDER_WEIGH-NET_WEIGHT,
+      S_WDWERK     FOR  YWUR_ORDER_WEIGH-WDPLANT,
+      S_BEF_BP     FOR  YWUR_ORDER_WEIGH-YY_BEF_BP,
+      S_WDMAIN     FOR  YWUR_ORDER_WEIGH-YY_WDPLANT_MAIN,
+      S_LOEVM      FOR  YWUR_ORDER_WEIGH-LOEVM.
+
+PARAMETERS: P_JAHR   LIKE YTVBAKQUANTS-QUANT_YEAR OBLIGATORY DEFAULT SY-DATUM(4).
+
+SELECTION-SCREEN END OF BLOCK A1.
+
+*SELECTION-SCREEN BEGIN OF LINE.
+*PARAMETERS: p_masch RADIOBUTTON GROUP gr01.
+*SELECTION-SCREEN COMMENT (30) TEXT-002 FOR FIELD p_masch .
+*SELECTION-SCREEN END OF LINE.
+*
+*SELECTION-SCREEN BEGIN OF LINE.
+*PARAMETERS: p_stamm RADIOBUTTON GROUP gr01.
+*SELECTION-SCREEN COMMENT (30) TEXT-004 FOR FIELD p_stamm.
+*SELECTION-SCREEN END OF LINE.
+
+
+SELECTION-SCREEN BEGIN OF BLOCK 2 WITH FRAME TITLE TEXT-004.
+
+PARAMETERS: P_ALV    TYPE C AS CHECKBOX DEFAULT 'X',
+            P_CSV    TYPE C AS CHECKBOX,
+            P_FOLDER TYPE STRING.
+*            p_folder  LIKE sxpgcolist-parameters.
+
+SELECTION-SCREEN END OF BLOCK 2.
+
+
+
+SELECTION-SCREEN BEGIN OF BLOCK B1 WITH FRAME TITLE TEXT-001.
+
+*SELECTION-SCREEN BEGIN OF LINE.
+*SELECTION-SCREEN COMMENT (31) TEXT-023 FOR FIELD p_clear.
+*PARAMETERS: p_clear  TYPE  c AS CHECKBOX .
+*
+*SELECTION-SCREEN END OF LINE.
+
+PARAMETERS P_LAYOUT  TYPE SLIS_VARI." DEFAULT '/STANDARD'.
+
+SELECTION-SCREEN END OF BLOCK B1.
+
+**********************************************************************
+INITIALIZATION.
+**********************************************************************
+
+  CLEAR: S_VARIANT.
+  S_VARIANT-REPORT  = SY-REPID.
+  S_VARIANT-HANDLE  = 'BT'.
+  S_VARIANT-VARIANT = P_LAYOUT.
+
+**********************************************************************
+AT SELECTION-SCREEN OUTPUT.
+**********************************************************************
+
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR P_LAYOUT.
+
+  CLEAR: S_VARIANT.
+  S_VARIANT-REPORT = SY-REPID.
+  S_VARIANT-HANDLE = 'BT'.
+
+  PERFORM VARIANT_HELP USING S_VARIANT.
+  IF SY-SUBRC = 0.
+    P_LAYOUT = S_VARIANT-VARIANT.
+  ENDIF.
+
+**********************************************************************
+START-OF-SELECTION.
+**********************************************************************
+
+  IF P_CSV    IS NOT INITIAL AND
+       P_FOLDER IS INITIAL.
+    MESSAGE TEXT-F01 TYPE 'I'.
+    EXIT.
+  ENDIF.
+
+  MOVE P_FOLDER TO LV_FILE.
+  CONDENSE LV_FILE.
+
+* CSV-Datei erstellen und Zugriff prüfen
+  IF P_CSV IS NOT INITIAL.
+* Zugriff auf Datei prüfen
+    OPEN DATASET LV_FILE FOR OUTPUT IN TEXT MODE ENCODING DEFAULT.     " RE_Unicode
+    IF SY-SUBRC <> 0.
+      MESSAGE TEXT-F01 TYPE 'E'.
+      RETURN.
+    ELSE.
+      CLOSE DATASET LV_FILE.
+    ENDIF.
+  ENDIF.
+
+  SELECT * FROM YWUR_ORDER_WEIGH INTO CORRESPONDING FIELDS OF TABLE I_OUT
+          WHERE ORDERNR         IN S_ORDER
+          AND   ORDER_DATE      IN S_ORDDAT
+          AND   ROUTE           IN S_ROUTE
+          AND   ERDAT           IN S_ERDAT
+          AND   ERNAM           IN S_ERNAM
+          AND   AEDAT           IN S_AEDAT
+          AND   AENAM           IN S_AENAM
+          AND   ORDER_LAUFNR    IN S_ORDLAU
+          AND   ACTUAL_DATE     IN S_ACTUAL
+          AND   WASTE_TYPE      IN S_WASTTY
+          AND   SERVICE_TYPE    IN S_SERVTY
+          AND   WDPLANTNR       IN S_WDWKNR
+          AND   WASTE_WERKS     IN S_WASWRK
+          AND   SDAUFNR         IN S_SDAUFN
+          AND   KUNNR           IN S_KUNNR
+          AND   POBJNR          IN S_POBJNR
+          AND   AVVCODE_ORDER   IN S_AVVCOD
+          AND   /WATP/WDPLANT_F IN S_DPLANT
+          AND   EXT_ID          IN S_EXT_ID
+          AND   LICENSE_NUM     IN S_LICENS
+          AND   NET_WEIGHT      IN S_NETGEW
+          AND   WDPLANT         IN S_WDWERK
+          AND   YY_BEF_BP       IN S_BEF_BP
+          AND   YY_WDPLANT_MAIN IN S_WDMAIN
+          AND   LOEVM           IN S_LOEVM.
+
+* Datenanreicherung
+
+* Wenn vkorg oder Belegart ausgewählt wurde, dann die Datenmenge eingrenzen.
+  IF S_VKORG IS NOT INITIAL OR S_AUART IS NOT INITIAL.
+    SELECT VBELN VKORG AUART FROM VBAK INTO TABLE LT_VBAK
+       FOR ALL ENTRIES IN I_OUT
+       WHERE VBELN = I_OUT-SDAUFNR
+       AND   VKORG IN S_VKORG
+       AND   AUART IN S_AUART.
+    IF LT_VBAK IS INITIAL.
+      REFRESH: I_OUT.
+    ELSE.
+      SORT I_OUT BY SDAUFNR.
+      LOOP AT I_OUT INTO S_OUT.
+        READ TABLE LT_VBAK INTO LS_VBAK WITH KEY VBELN = S_OUT-SDAUFNR.
+        IF SY-SUBRC <> 0.
+          S_OUT-DEL = 'X'.
+          MODIFY I_OUT FROM S_OUT.
+        ENDIF.
+      ENDLOOP.
+      DELETE I_OUT WHERE DEL = 'X'.
+    ENDIF.
+  ENDIF.
+
+  SORT I_OUT BY SDAUFNR.
+
+  LOOP AT I_OUT INTO S_OUT.
+* Insert Szotyori/Duchow 24.04.2023 - neue Feld YWUR_NETWEIGHT_LONG in Struktur YWUR_BETRIEBSTAGEBUCH wegen Feldüberlauf bei Summe im ALV mit Länge 15 eingefügt.
+* Es wurde das Datenelment YWUR_EWEIGHT_NET den Feld YWUR_NETWEIGHT_LONG zugeordnet. Das Nettogewicht wird in das Feld YWUR_NETWEIGHT_LONG kopiert.
+    IF S_OUT-NET_WEIGHT IS NOT INITIAL.
+      S_OUT-YWUR_NETWEIGHT_LONG = S_OUT-NET_WEIGHT.
+    ENDIF.
+* End of Insert Szotyori/Duchow 24.04.2023
+* Text der Route
+    IF S_OUT-ROUTE IS NOT INITIAL.
+      SELECT SINGLE ROUTE_TXT  FROM EWAROUTE INTO S_OUT-ROUTE_TXT
+           WHERE ROUTE = S_OUT-ROUTE.
+    ENDIF.
+* Text Abfallmaterial
+    IF S_OUT-WASTE_TYPE IS NOT INITIAL.
+      SELECT SINGLE MAKTX  FROM MAKT INTO S_OUT-MAKTX
+          WHERE MATNR = S_OUT-WASTE_TYPE
+          AND   SPRAS = SY-LANGU.
+    ENDIF.
+* Text Leistungsart
+    IF S_OUT-SERVICE_TYPE IS NOT INITIAL.
+      SELECT SINGLE VTEXT FROM TESERVICETYPET INTO S_OUT-VTEXT
+           WHERE SERVICE_TYPE = S_OUT-SERVICE_TYPE
+           AND   SPRAS = SY-LANGU.
+    ENDIF.
+* Text Entsorgungsanlage und EA-Id's
+    IF S_OUT-WDPLANTNR IS NOT INITIAL.
+      SELECT SINGLE DESCRIPTION FROM EWA_EL_WDPLANT INTO S_OUT-WDPLANT_TXT
+           WHERE WDPLANTNR = S_OUT-WDPLANTNR.
+
+      SELECT SINGLE IDENTTYPE IDNUMBER FROM /WATP/TWDPLANTID
+             INTO (S_OUT-IDENTTYPE, S_OUT-IDNUMBER)
+         WHERE WDPLANTNR = S_OUT-WDPLANTNR
+         AND   VALID_DATE_FROM <= SY-DATUM
+         AND   VALID_DATE_TO => SY-DATUM.
+    ENDIF.
+* SD-Informationen
+    IF S_OUT-SDAUFNR IS NOT INITIAL.
+      SELECT SINGLE AUART VKORG FROM VBAK INTO (S_OUT-AUART, S_OUT-VKORG)
+          WHERE VBELN = S_OUT-SDAUFNR.
+      SELECT SINGLE BSTKD FROM VBKD INTO S_OUT-BSTKD
+        WHERE VBELN = S_OUT-SDAUFNR.
+      SELECT SINGLE AUFNR FROM VBAP INTO S_OUT-AUFNR
+         WHERE VBELN = S_OUT-SDAUFNR
+         AND   POSNR = S_OUT-SDPOSNR.
+      IF SY-SUBRC = 0 AND S_OUT-AUFNR IS NOT INITIAL.
+        SELECT SINGLE KTEXT FROM VBAK INTO S_OUT-KTEXT
+           WHERE VBELN = S_OUT-AUFNR.
+      ENDIF.
+
+      SELECT SINGLE QUANT_YEAR TARGET_QUANTITY QUANTITY_UNIT FROM YTVBAKQUANTS
+        INTO (S_OUT-QUANT_YEAR, S_OUT-TARGET_QUANTITY, S_OUT-QUANTITY_UNIT)
+          WHERE VBELN = S_OUT-SDAUFNR
+          AND   QUANT_YEAR = P_JAHR.
+    ENDIF.
+* Adressinformationen Erzeuger
+    IF S_OUT-ADDRNR IS NOT INITIAL.
+      SELECT SINGLE NAME1 NAME2 NAME3 CITY1 POST_CODE1 FROM ADRC
+          INTO CORRESPONDING FIELDS OF S_OUT
+        WHERE ADDRNUMBER = S_OUT-ADDRNR.
+    ENDIF.
+
+
+* Techn. Platz Kurzbezeichung
+    IF S_OUT-SERVLOC IS NOT INITIAL.
+      SELECT SINGLE PLTXT FROM IFLOTX INTO S_OUT-PLTXT
+        WHERE TPLNR = S_OUT-SERVLOC
+        AND   SPRAS = SY-LANGU.
+    ENDIF.
+* Kundenwerte
+    IF S_OUT-KUNNR IS NOT INITIAL.
+      SELECT SINGLE NAME1 NAME2 ORT01 PSTLZ FROM KNA1 INTO
+          (S_OUT-KD_NAME1, S_OUT-KD_NAME2, S_OUT-KD_ORT, S_OUT-KD_PLZ)
+        WHERE KUNNR = S_OUT-KUNNR.
+
+      SELECT SINGLE IDENTTYPE IDNUMBER FROM /WATP/TSRCPLID INTO
+           (S_OUT-ERZ_ID_TYPE, S_OUT-ERZ_ID_NR)
+        WHERE PARTNER = S_OUT-KUNNR
+        AND   DEVLOC  = S_OUT-SERVLOC
+        AND   VALID_DATE_FROM <= SY-DATUM
+        AND   VALID_DATE_TO => SY-DATUM.
+    ENDIF.
+* Text AAV
+    IF S_OUT-AVVCODE_ORDER IS NOT INITIAL.
+      SELECT SINGLE DESCRIPTION FROM /WATP/TAVVCATHT INTO S_OUT-AVV_TEXT
+          WHERE AVVCODE = S_OUT-AVVCODE_ORDER
+          AND   SPRAS   = SY-LANGU.
+    ENDIF.
+
+* Daten zur Zielanlage
+    IF S_OUT-/WATP/WDPLANT_F IS NOT INITIAL.
+      SELECT SINGLE DESCRIPTION FROM EWA_EL_WDPLANT INTO S_OUT-ZIEL_TXT
+           WHERE WDPLANTNR = S_OUT-/WATP/WDPLANT_F.
+
+      SELECT SINGLE IDENTTYPE IDNUMBER FROM /WATP/TWDPLANTID
+             INTO (S_OUT-ZIEL_ID_TYPE, S_OUT-ZIEL_ID_NR)
+         WHERE WDPLANTNR = S_OUT-/WATP/WDPLANT_F
+         AND   VALID_DATE_FROM <= SY-DATUM
+         AND   VALID_DATE_TO => SY-DATUM.
+    ENDIF.
+* Probe Informationen
+    IF S_OUT-POBJNR_WEIGH IS NOT INITIAL.
+      SELECT SINGLE SAMPLENR FROM EWA_EL_SAMPLE INTO S_OUT-PROBENNR
+        WHERE YY_POBJNR = S_OUT-POBJNR_WEIGH.
+      IF SY-SUBRC = 0.
+        SELECT A~SAMPLEPARAMNR  A~SAMPLEPARAMVALUE B~SAMPLEPARAMUNIT
+             FROM EWA_EL_SAMPLEPAR    AS A
+             INNER JOIN  TEWA_EL_003  AS B
+               ON A~SAMPLEPARAMNR EQ B~SAMPLEPARAMNR INTO TABLE I_PROBEN
+            WHERE SAMPLENR = S_OUT-PROBENNR.
+        LOOP AT I_PROBEN INTO S_PROBE.
+          CHECK SY-TABIX < 6.
+          PERFORM SET_PROBEN USING SY-TABIX S_PROBE S_OUT.
+        ENDLOOP.
+      ENDIF.
+    ENDIF.
+
+* Daten zur Entsorgungsanlage
+    IF S_OUT-WDPLANT IS NOT INITIAL.
+      SELECT SINGLE DESCRIPTION FROM EWA_EL_WDPLANT INTO S_OUT-ENTS_TXT
+           WHERE WDPLANTNR = S_OUT-WDPLANT.
+
+      SELECT SINGLE IDENTTYPE IDNUMBER FROM /WATP/TWDPLANTID
+             INTO (S_OUT-ENTS_ID_TYPE, S_OUT-ENTS_ID_NR)
+         WHERE WDPLANTNR = S_OUT-WDPLANT
+         AND   VALID_DATE_FROM <= SY-DATUM
+         AND   VALID_DATE_TO => SY-DATUM.
+    ENDIF.
+* Schichtdatum, Begleitscheinnummer und Entsorgungsnachweis (Erweiterung 30.10.2026)
+* (interne Nachweisnr. aus dem Waagevorgang -> NWNR aus /WATP/TARBNW)
+    DATA LV_NWINTNR TYPE EWA_WA_WEIGHPROC-/WATP/NWINTNR.
+    CLEAR: LV_NWINTNR, S_OUT-YY_NOTENR, S_OUT-YY_NWNR.
+    IF NOT S_OUT-EXT_ID IS INITIAL.
+      SELECT SINGLE DELIVERYTYPE SCHDATUM /WATP/NOTENR /WATP/NWINTNR
+           FROM EWA_WA_WEIGHPROC
+           INTO (S_OUT-DELIVERYTYPE, S_OUT-SCHDATUM, S_OUT-YY_NOTENR, LV_NWINTNR)
+        WHERE WEIGHINGNR  = S_OUT-EXT_ID
+        AND   ORDERNR     = S_OUT-ORDERNR.
+      IF SY-SUBRC = 0 AND LV_NWINTNR IS NOT INITIAL.
+        SELECT SINGLE NWNR FROM /WATP/TARBNW
+             INTO S_OUT-YY_NWNR
+          WHERE NWINTNR = LV_NWINTNR.
+      ENDIF.
+    ENDIF.
+
+* AVV-Code Wiegedaten
+    IF S_OUT-AVVCODE_WEIGH IS NOT INITIAL.
+      SELECT SINGLE DESCRIPTION FROM /WATP/TAVVCATHT INTO S_OUT-AVV_WIEG_TEXT
+          WHERE AVVCODE = S_OUT-AVVCODE_WEIGH
+          AND   SPRAS   = SY-LANGU.
+    ENDIF.
+* Daten zum Lieferanten
+    IF S_OUT-YY_BEF_BP IS NOT INITIAL.
+      SELECT SINGLE NAME1 NAME2 ORT01 PSTLZ FROM LFA1 INTO
+            (S_OUT-LF_NAME1, S_OUT-LF_NAME2, S_OUT-LF_ORT, S_OUT-LF_PLZ)
+             WHERE LIFNR = S_OUT-YY_BEF_BP.
+    ENDIF.
+* Bezeichnung Entsorgungsanlage
+    IF S_OUT-YY_WDPLANT_MAIN IS NOT INITIAL.
+      SELECT SINGLE DESCRIPTION FROM EWA_EL_WDPLANT INTO S_OUT-HAUPT_ZIEL_TXT
+         WHERE WDPLANTNR = S_OUT-YY_WDPLANT_MAIN.
+    ENDIF.
+
+* Bestellwerte ermitteln
+    IF S_OUT-TR_KONNR_SC IS NOT INITIAL.
+      SELECT SINGLE EKORG FROM EKKO INTO S_OUT-TRANS_EKORG
+          WHERE EBELN = S_OUT-TR_KONNR_SC.
+      SELECT SINGLE TXZ01  FROM EKPO INTO S_OUT-TRANS_TXZ01
+         WHERE EBELN =  S_OUT-TR_KONNR_SC
+         AND   EBELP =  S_OUT-TR_KTPNR_SC.
+    ENDIF.
+
+* WE und RE Wert ermitteln
+    IF NOT S_OUT-TR_EBELN_SC IS INITIAL.
+      SELECT * FROM EKBE INTO LS_EKBE
+        WHERE EBELN =  S_OUT-TR_EBELN_SC
+        AND   EBELP =  S_OUT-TR_EBELP_SC.
+        IF LS_EKBE-SHKZG = 'H'.
+          LS_EKBE-DMBTR = LS_EKBE-DMBTR * -1.
+        ENDIF.
+        S_OUT-WAERS = LS_EKBE-WAERS.
+        CASE LS_EKBE-VGABE.
+          WHEN '1'.
+            ADD LS_EKBE-DMBTR TO S_OUT-TRANS_WE.
+          WHEN '2'.
+            ADD LS_EKBE-DMBTR TO S_OUT-TRANS_RE.
+        ENDCASE.
+
+      ENDSELECT.
+    ENDIF.
+
+    IF S_OUT-ENT_KONNR_SC IS NOT INITIAL.
+      SELECT SINGLE EKORG FROM EKKO INTO S_OUT-ENTSORG_EKORG
+          WHERE EBELN = S_OUT-ENT_KONNR_SC.
+      SELECT SINGLE TXZ01  FROM EKPO INTO S_OUT-ENTSORG_TXZ01
+         WHERE EBELN =  S_OUT-ENT_KONNR_SC
+         AND   EBELP =  S_OUT-ENT_KTPNR_SC.
+    ENDIF.
+
+* WE und RE Wert ermitteln
+    IF NOT S_OUT-ENT_EBELN_SC IS INITIAL.
+      SELECT * FROM EKBE INTO LS_EKBE
+        WHERE EBELN =  S_OUT-ENT_EBELN_SC
+        AND   EBELP =  S_OUT-ENT_EBELP_SC.
+        IF LS_EKBE-SHKZG = 'H'.
+          LS_EKBE-DMBTR = LS_EKBE-DMBTR * -1.
+        ENDIF.
+        S_OUT-WAERS = LS_EKBE-WAERS.
+        CASE LS_EKBE-VGABE.
+          WHEN '1'.
+            ADD LS_EKBE-DMBTR TO S_OUT-ENTSORG_WE.
+          WHEN '2'.
+            ADD LS_EKBE-DMBTR TO S_OUT-ENTSORG_RE.
+        ENDCASE.
+
+      ENDSELECT.
+    ENDIF.
+
+    CLEAR: LV_VBELN, LV_POSNR.
+    REFRESH: I_VBFA, I_VBFA_L, I_VBAP.
+
+    SELECT * FROM VBAP INTO CORRESPONDING FIELDS OF TABLE I_VBAP
+       WHERE VBELN     = S_OUT-SDAUFNR_NACH
+*       AND   POSNR     = S_OUT-SDPOSNR
+       AND   YY_POBJNR = S_OUT-POBJNR.
+
+
+    SORT I_VBAP.
+    CLEAR: LS_VBAP, SY-SUBRC.
+    CASE S_OUT-AUART.
+      WHEN 'ZZIN' OR 'ZZOU'.
+        READ TABLE I_VBAP INTO LS_VBAP INDEX 1.
+      WHEN 'ZIN' OR 'ZOUT' OR 'ZOUM' OR 'ZZOM'.
+        READ TABLE I_VBAP INTO LS_VBAP INDEX 2.
+      WHEN OTHERS.
+        REFRESH: I_VBAP.
+        SY-SUBRC = 4.
+    ENDCASE.
+
+    IF SY-SUBRC = 0.
+      S_OUT-POSNR_NACH = LS_VBAP-POSNR.
+* Kontrakt und Lastschriftsanforderung ermitteln
+      SELECT SINGLE * FROM VBFA INTO LS_VBFA
+            WHERE VBELV = LS_VBAP-VBELN
+            AND   POSNV = LS_VBAP-POSNR
+            AND   VBTYP_V = 'L'
+            AND   VBTYP_N = 'P'.
+
+      IF SY-SUBRC = 0.
+        S_OUT-VBELN = LS_VBFA-VBELN.
+        S_OUT-POSNR = LS_VBFA-POSNN.
+      ENDIF.
+
+    ENDIF.
+*
+*    SELECT SINGLE VBELN POSNN FROM VBFA INTO ( LV_VBELN, LV_POSNR )
+*        WHERE VBELV = S_OUT-SDAUFNR
+*        AND   POSNV = S_OUT-SDPOSNR
+*        AND   VBTYP_V = 'G'
+*        AND   VBTYP_N = 'L'.
+
+
+* Belegfluss zur Postion 20 des Kontraktes
+*    IF LV_AUFNR <> S_OUT-SDAUFNR.
+*      CLEAR: S_VBCO6, LV_VBTYP, I_VBFA, LV_VBELN.
+*      REFRESH: I_VBFA.
+*      LV_VBTYP      = 'G'.
+*      S_VBCO6-MANDT = SY-MANDT.
+*      S_VBCO6-VBELN = S_OUT-SDAUFNR.
+*      S_VBCO6-POSNR = '000020'.
+*
+*      CALL FUNCTION 'RV_ORDER_FLOW_INFORMATION'
+*        EXPORTING
+**         aufbereitung  = '1'
+*          COMWA         = S_VBCO6
+*          BELEGTYP      = LV_VBTYP
+*        IMPORTING
+*          BELEGTYP_BACK = LV_VBTYP
+*        TABLES
+*          VBFA_TAB      = I_VBFA
+*        EXCEPTIONS
+*          NO_VBUK_FOUND = 05
+*          NO_VBFA       = 04.
+*
+*      LV_AUFNR = S_OUT-SDAUFNR.
+*
+*      READ TABLE I_VBFA INTO LS_VBFA WITH KEY VBELV = S_OUT-SDAUFNR_NACH
+*                                            VBTYP_N = 'P'.
+*      IF SY-SUBRC = 0.
+*        S_OUT-VBELN = LV_VBELN = LS_VBFA-VBELN.
+*      ENDIF.
+*    ELSE.
+*      S_OUT-VBELN = LV_VBELN.
+*
+*    ENDIF.
+
+
+    MODIFY I_OUT FROM S_OUT.
+
+  ENDLOOP.
+
+* Erweiterung 02.11.2026: Entsorgungsnachweis und Begleitscheinnr. auf die
+* zugehoerige Eingangszeile spiegeln (gleicher Entsorgungsauftrag und gleiche
+* Auftragsposition). Die Eingangszeile hat keinen eigenen Waagevorgang und
+* wuerde sonst leer bleiben.
+  TYPES: BEGIN OF LTY_NW,
+           ORDERNR   LIKE S_OUT-ORDERNR,
+           POBJNR    LIKE S_OUT-POBJNR,
+           YY_NWNR   LIKE S_OUT-YY_NWNR,
+           YY_NOTENR LIKE S_OUT-YY_NOTENR,
+         END OF LTY_NW.
+  DATA: LT_NW TYPE SORTED TABLE OF LTY_NW WITH NON-UNIQUE KEY ORDERNR POBJNR,
+        LS_NW TYPE LTY_NW.
+
+* Zeilen mit Nachweis/Begleitschein als Quelle merken
+  LOOP AT I_OUT INTO S_OUT WHERE POBJNR IS NOT INITIAL.
+    IF S_OUT-YY_NWNR IS NOT INITIAL OR S_OUT-YY_NOTENR IS NOT INITIAL.
+      CLEAR LS_NW.
+      LS_NW-ORDERNR   = S_OUT-ORDERNR.
+      LS_NW-POBJNR    = S_OUT-POBJNR.
+      LS_NW-YY_NWNR   = S_OUT-YY_NWNR.
+      LS_NW-YY_NOTENR = S_OUT-YY_NOTENR.
+      INSERT LS_NW INTO TABLE LT_NW.
+    ENDIF.
+  ENDLOOP.
+
+* Zeilen ohne Nachweis/Begleitschein aus der Quellzeile fuellen
+  LOOP AT I_OUT INTO S_OUT WHERE POBJNR IS NOT INITIAL.
+    IF S_OUT-YY_NWNR IS INITIAL AND S_OUT-YY_NOTENR IS INITIAL.
+      READ TABLE LT_NW INTO LS_NW
+           WITH KEY ORDERNR = S_OUT-ORDERNR
+                    POBJNR  = S_OUT-POBJNR.
+      IF SY-SUBRC = 0.
+        S_OUT-YY_NWNR   = LS_NW-YY_NWNR.
+        S_OUT-YY_NOTENR = LS_NW-YY_NOTENR.
+        MODIFY I_OUT FROM S_OUT.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+
+
+END-OF-SELECTION.
+
+* CSV-Datei erstellen
+  IF P_CSV IS NOT INITIAL.
+    PERFORM CREATE_FILE.
+  ENDIF.
+
+  IF P_ALV IS NOT INITIAL.
+    PERFORM LAYOUT_SETTINGS .
+    ALV->DISPLAY( ).
+  ENDIF.
+
+
+FORM  SET_PROBEN USING L_IN LS_PROBE TYPE T_PROBEN  LS_OUT LIKE S_OUT.
+  DATA: LV_PAR(20) TYPE C,
+        LV_VAL(20) TYPE C,
+        LV_UNI(20) TYPE C,
+        LV_IND(1)  TYPE N.
+
+  LV_IND = L_IN.
+
+  FIELD-SYMBOLS: <FS_PAR>, <FS_VAL>, <FS_UNI>.
+
+  CONCATENATE 'LS_OUT-PROBE_PAR' LV_IND INTO LV_PAR.
+  CONCATENATE 'LS_OUT-PROBE_VAL' LV_IND INTO LV_VAL.
+  CONCATENATE 'LS_OUT-PROBE_UNI' LV_IND INTO LV_UNI.
+
+  ASSIGN: (LV_PAR)  TO <FS_PAR>,
+          (LV_VAL)  TO <FS_VAL>,
+          (LV_UNI)  TO <FS_UNI>.
+
+  <FS_PAR>  = LS_PROBE-SAMPLEPARAMNR.
+  <FS_VAL>  = LS_PROBE-SAMPLEPARAMVALUE.
+  <FS_UNI>  = LS_PROBE-SAMPLEPARAMUNIT.
+
+ENDFORM.
+*&---------------------------------------------------------------------*
+*&      Form  LAYOUT_SETTINGS
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM LAYOUT_SETTINGS .
+
+  DATA: LS_HEADER     TYPE LVC_TITLE,
+        L_MEDIUM_TEXT TYPE SCRTEXT_M.
+
+  TRY.
+      CALL METHOD CL_SALV_TABLE=>FACTORY
+        IMPORTING
+          R_SALV_TABLE = ALV
+        CHANGING
+          T_TABLE      = I_OUT.
+    CATCH CX_SALV_MSG INTO MESSAGE.
+  ENDTRY.
+
+  LS_HEADER = TEXT-A01.
+
+  LAYOUT_SETTING = ALV->GET_LAYOUT( ).
+
+  LAYOUT_KEY-REPORT = SY-REPID.
+  LAYOUT_KEY-HANDLE = 'BT'.
+
+  LAYOUT_SETTING->SET_KEY( LAYOUT_KEY ).
+
+  LAYOUT_SETTING->GET_DEFAULT_LAYOUT( RECEIVING VALUE = S_LAYOUT ).
+*  layout_setting->set_default( 'X' ).
+  LAYOUT_SETTING->SET_SAVE_RESTRICTION( IF_SALV_C_LAYOUT=>RESTRICT_NONE ).
+  IF P_LAYOUT IS NOT INITIAL.
+    S_LAYOUT-LAYOUT = P_LAYOUT.
+    LAYOUT_SETTING->SET_INITIAL_LAYOUT( S_LAYOUT-LAYOUT ).
+  ENDIF.
+
+  CALL FUNCTION 'GET_COMPONENT_LIST'
+    EXPORTING
+      PROGRAM    = SY-REPID
+      FIELDNAME  = 'YWUR_BETRIEBSDATEN'
+    TABLES
+      COMPONENTS = LT_LIST_STRUC.
+
+  TRY.
+
+      COLUMNS = ALV->GET_COLUMNS( ).
+      COLUMNS->SET_OPTIMIZE( ).
+
+*      gr_columns = alv->get_columns( ).
+*
+*      gr_column ?= gr_columns->get_column( 'ORDERNR' ).
+*      gr_column->set_key( 'X' ).
+**     gr_column->set_symbol( 'X' ).
+
+    CATCH CX_SALV_NOT_FOUND INTO NOT_FOUND.
+  ENDTRY.
+
+  DISPLAY_SETTINGS = ALV->GET_DISPLAY_SETTINGS( ).
+  DISPLAY_SETTINGS->SET_STRIPED_PATTERN( ABAP_TRUE ).
+  DISPLAY_SETTINGS->SET_LIST_HEADER( LS_HEADER ).
+
+  GR_FUNCT = ALV->GET_FUNCTIONS( ).
+  GR_FUNCT->SET_ALL( ABAP_TRUE ).
+
+  GR_EVENTS = ALV->GET_EVENT( ).
+
+  CREATE OBJECT GO_EVENTS.
+
+  SET HANDLER GO_EVENTS->ON_DOUBLE_CLICK FOR GR_EVENTS.
+
+*  lt_columd_list = columns->t_columns.
+
+  LOOP AT LT_LIST_STRUC INTO DATA(LS_LIST_STRUC).
+    TRY.
+        COLUMN = COLUMNS->GET_COLUMN( LS_LIST_STRUC-COMPNAME ).
+        LV_NAME = LV_FIELD = LS_LIST_STRUC-COMPNAME.
+*        column->set_short_text( lv_name ).
+*        l_medium_text = lv_name.
+*        column->set_medium_text( l_medium_text ).
+
+
+        GR_COLUMNS = ALV->GET_COLUMNS( ).
+
+        GR_COLUMN ?= GR_COLUMNS->GET_COLUMN( LV_FIELD ).
+        GR_COLUMN->SET_KEY( ' ' ).
+
+        CASE LV_NAME.
+          WHEN 'MANDT'  OR 'DEL'.
+            GR_COLUMN->SET_TECHNICAL( 'X' ).
+
+          WHEN 'ORDERNR'.
+            GR_COLUMN->SET_KEY( 'X' ).
+
+          WHEN 'AVVCODE_WEIGH'.
+            COLUMN->SET_SHORT_TEXT( 'AVV-Wgdat' ).
+            COLUMN->SET_LONG_TEXT( 'AVVCode-Wiegedaten' ).
+            COLUMN->SET_MEDIUM_TEXT( 'AVV-Wiegedaten' ).
+
+          WHEN 'AVVCODE_ORDER'.
+            COLUMN->SET_SHORT_TEXT( 'AVV-Order' ).
+            COLUMN->SET_LONG_TEXT( 'AVVCode-Order' ).
+            COLUMN->SET_MEDIUM_TEXT( 'AVV-Order' ).
+
+          WHEN 'HOBJNR'.
+            COLUMN->SET_SHORT_TEXT( 'Objnr. Ent' ).
+            COLUMN->SET_LONG_TEXT( 'Objnr. Ents.auftrag' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Objnr. Ents.auftrag' ).
+
+          WHEN 'POBJNR'.
+            COLUMN->SET_SHORT_TEXT( 'ObjEntPos' ).
+            COLUMN->SET_LONG_TEXT( 'Objnr. Ents.Auftr.Pos.' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Objnr.Ents.Auf.Pos.' ).
+
+          WHEN 'POBJNR_WEIGHT'.
+            COLUMN->SET_SHORT_TEXT( 'Obj.WNr' ).
+            COLUMN->SET_LONG_TEXT( 'Objnr. Wiegenote' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Objnr. Wiegenote' ).
+
+          WHEN 'AUART'.
+            COLUMN->SET_SHORT_TEXT( 'SD-Bel.art' ).
+            COLUMN->SET_LONG_TEXT( 'SD-Vertriebsbelegart' ).
+            COLUMN->SET_MEDIUM_TEXT( 'SD-Belegart' ).
+
+          WHEN 'VKORG'.
+            COLUMN->SET_SHORT_TEXT( 'SD-VkOrg' ).
+            COLUMN->SET_LONG_TEXT( 'SD-VkOrg' ).
+            COLUMN->SET_MEDIUM_TEXT( 'SD-VkOrg' ).
+
+          WHEN 'GROSS_WDATE'.
+            COLUMN->SET_SHORT_TEXT( 'Br.Wiedat' ).
+            COLUMN->SET_LONG_TEXT( 'Brutto Wiegedatum' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Brutto Wiegedatum' ).
+
+          WHEN 'GROSS_WTIME'.
+            COLUMN->SET_SHORT_TEXT( 'Br.Wiezeit' ).
+            COLUMN->SET_LONG_TEXT( 'Brutto Wiegeuhrzeit' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Brutto Wiegezeit' ).
+
+          WHEN 'TARE_WDATE'.
+            COLUMN->SET_SHORT_TEXT( 'Tar.Wiedat' ).
+            COLUMN->SET_LONG_TEXT( 'Tara Wiegedatum' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Tara Wiegedatum' ).
+
+          WHEN 'TARE_WTIME'.
+            COLUMN->SET_SHORT_TEXT( 'TarWiezeit' ).
+            COLUMN->SET_LONG_TEXT( 'Tara Wiegeuhrzeit' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Tara Wiegezeit' ).
+
+          WHEN 'BSTKD'.
+            COLUMN->SET_SHORT_TEXT( 'CAS-Ver.Nr' ).
+            COLUMN->SET_LONG_TEXT( 'CAS-VertragsNr.' ).
+            COLUMN->SET_MEDIUM_TEXT( 'CAS-VertragsNr.' ).
+
+          WHEN 'NAME1'.
+            COLUMN->SET_SHORT_TEXT( 'Erz.Name1' ).
+            COLUMN->SET_LONG_TEXT( 'Erz.Name1' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Erz.Name1' ).
+
+          WHEN 'NAME2'.
+            COLUMN->SET_SHORT_TEXT( 'Erz.Name2' ).
+            COLUMN->SET_LONG_TEXT( 'Erz.Name2' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Erz.Name2' ).
+
+          WHEN 'NAME3'.
+            COLUMN->SET_SHORT_TEXT( 'Erz.Name3' ).
+            COLUMN->SET_LONG_TEXT( 'Erz.Name3' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Erz.Name3' ).
+
+          WHEN 'CITY1'.
+            COLUMN->SET_SHORT_TEXT( 'Erz.Ort' ).
+            COLUMN->SET_LONG_TEXT( 'Erz.Ort' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Erz.Ort' ).
+
+          WHEN 'POST_CODE1'.
+            COLUMN->SET_SHORT_TEXT( 'Erz.PLZ' ).
+            COLUMN->SET_LONG_TEXT( 'Erz.PLZ' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Erz.PLZ' ).
+          WHEN 'PLTXT'.
+            COLUMN->SET_SHORT_TEXT( 'Erz.Bezei' ).
+            COLUMN->SET_LONG_TEXT( 'Erz.Kurzbezeichnung' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Erz.Bezeichnung' ).
+
+          WHEN 'KD_NAME1'.
+            COLUMN->SET_SHORT_TEXT( 'GP-Name1' ).
+            COLUMN->SET_LONG_TEXT( 'GP-Name1' ).
+            COLUMN->SET_MEDIUM_TEXT( 'GP-Name1' ).
+
+          WHEN 'KD_NAME2'.
+            COLUMN->SET_SHORT_TEXT( 'GP-Name2' ).
+            COLUMN->SET_LONG_TEXT( 'GP-Name2' ).
+            COLUMN->SET_MEDIUM_TEXT( 'GP-Name2' ).
+
+          WHEN 'KD_ORT'.
+            COLUMN->SET_SHORT_TEXT( 'GP-Ort' ).
+            COLUMN->SET_LONG_TEXT( 'GP-Ort' ).
+            COLUMN->SET_MEDIUM_TEXT( 'GP-Ort' ).
+
+          WHEN 'KD_PLZ'.
+            COLUMN->SET_SHORT_TEXT( 'GP-PLZ' ).
+            COLUMN->SET_LONG_TEXT( 'GP-PLZ' ).
+            COLUMN->SET_MEDIUM_TEXT( 'GP-PLZ' ).
+
+          WHEN 'LF_NAME1'.
+            COLUMN->SET_SHORT_TEXT( 'Befö.Name1' ).
+            COLUMN->SET_LONG_TEXT( 'Beförder-Name1' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Beförderer-Name1' ).
+
+          WHEN 'LF_NAME2'.
+            COLUMN->SET_SHORT_TEXT( 'Befö.Name2' ).
+            COLUMN->SET_LONG_TEXT( 'Beförderer-Name2' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Beförderer-Name2' ).
+
+          WHEN 'LF_ORT'.
+            COLUMN->SET_SHORT_TEXT( 'Befö.Ort' ).
+            COLUMN->SET_LONG_TEXT( 'Beförderer-Ort' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Beförderer-Ort' ).
+
+          WHEN 'LF_PLZ'.
+            COLUMN->SET_SHORT_TEXT( 'Befö.PLZ' ).
+            COLUMN->SET_LONG_TEXT( 'Beförderer-PLZ' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Beförderer-PLZ' ).
+
+
+          WHEN 'ERZ_ID_TYPE'.
+            COLUMN->SET_SHORT_TEXT( 'GP-ID Type' ).
+            COLUMN->SET_LONG_TEXT( 'GP-ID Type' ).
+            COLUMN->SET_MEDIUM_TEXT( 'GP-ID Type' ).
+
+          WHEN 'ERZ_ID_NR'.
+            COLUMN->SET_SHORT_TEXT( 'GP-ID Nr.' ).
+            COLUMN->SET_LONG_TEXT( 'GP-ID Nr.' ).
+            COLUMN->SET_MEDIUM_TEXT( 'GP-ID Nr.' ).
+
+          WHEN 'AVV_TEXT'.
+            COLUMN->SET_SHORT_TEXT( 'AVV-Text' ).
+            COLUMN->SET_LONG_TEXT( 'AVV-Text' ).
+            COLUMN->SET_MEDIUM_TEXT( 'AVV-Text' ).
+
+          WHEN 'AVV_WIEG_TEXT'.
+            COLUMN->SET_SHORT_TEXT( 'AVV-WDText' ).
+            COLUMN->SET_LONG_TEXT( 'AVV-WiegeDaten Text' ).
+            COLUMN->SET_MEDIUM_TEXT( 'AVV-WiegeDaten Text' ).
+
+          WHEN 'ZIEL_TXT'.
+            COLUMN->SET_SHORT_TEXT( 'Ziel Text' ).
+            COLUMN->SET_LONG_TEXT( 'Zielanlage Text' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Zielanlage Text' ).
+
+          WHEN 'ZIEL_ID_TYPE'.
+            COLUMN->SET_SHORT_TEXT( 'Ziel-IDTyp' ).
+            COLUMN->SET_LONG_TEXT( 'Zielanlage ID Type' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Zielanlage ID Type' ).
+
+          WHEN 'ZIEL_ID_NR'.
+            COLUMN->SET_SHORT_TEXT( 'Ziel-ID Nr' ).
+            COLUMN->SET_LONG_TEXT( 'Zielanlage ID Nr' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Zielanlage ID Nr' ).
+
+          WHEN 'ENTS_TXT'.
+            COLUMN->SET_SHORT_TEXT( 'Ents.Text' ).
+            COLUMN->SET_LONG_TEXT( 'Ents. Wiegedaten Text' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Ents. Wiegedat.Text' ).
+
+          WHEN 'ENTS_ID_TYPE'.
+            COLUMN->SET_SHORT_TEXT( 'Ents-IDTyp' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg.Wiegedaten ID-Typ' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Ents.Wiegedat ID-Typ' ).
+
+          WHEN 'ENTS_ID_NR'.
+            COLUMN->SET_SHORT_TEXT( 'Ents-ID Nr' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg.Wiegedaten ID Nr' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Ents.Wiegedat ID Nr' ).
+
+
+          WHEN 'PROBENR'.
+            COLUMN->SET_SHORT_TEXT( 'Probe-Nr.' ).
+            COLUMN->SET_LONG_TEXT( 'Probe-Nr.' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Probe-Nr.' ).
+
+          WHEN 'HAUPT_ZIEL_TXT'.
+            COLUMN->SET_SHORT_TEXT( 'HptZielTxt' ).
+            COLUMN->SET_LONG_TEXT( 'Hauptzielanlage Text' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Hauptzielanlage Text' ).
+
+* neue Felder ab 04/2021
+          WHEN 'AUFNR'.
+            COLUMN->SET_SHORT_TEXT( 'SD-Co-Auf' ).
+            COLUMN->SET_LONG_TEXT( 'SD-Co-Auftrag' ).
+            COLUMN->SET_MEDIUM_TEXT( 'SD-Co-Auftrag' ).
+
+          WHEN 'KTEXT'.
+            COLUMN->SET_SHORT_TEXT( 'SD-Co-Txt' ).
+            COLUMN->SET_LONG_TEXT( 'SD-Co-Auftragskurztext' ).
+            COLUMN->SET_MEDIUM_TEXT( 'SD-Co-Auftr.kurztext' ).
+
+          WHEN 'QUANT_YEAR'.
+            COLUMN->SET_SHORT_TEXT( 'SD-SoJahr' ).
+            COLUMN->SET_LONG_TEXT( 'SD-Sollmenge Jahr' ).
+            COLUMN->SET_MEDIUM_TEXT( 'SD-Sollmenge Jahr' ).
+
+          WHEN 'TARGET_QUANTITY'.
+            COLUMN->SET_SHORT_TEXT( 'SD-So.p.a.' ).
+            COLUMN->SET_LONG_TEXT( 'SD-Sollmenge p.a.' ).
+            COLUMN->SET_MEDIUM_TEXT( 'SD-Sollmenge p.a.' ).
+
+          WHEN 'QUANT_UNIT'.
+            COLUMN->SET_SHORT_TEXT( 'SD-SoEin' ).
+            COLUMN->SET_LONG_TEXT( 'SD-Sollmenge Maßeinheit' ).
+            COLUMN->SET_MEDIUM_TEXT( 'SD-Sollmenge Einh.' ).
+
+          WHEN 'POSNR_NACH'.
+            COLUMN->SET_SHORT_TEXT( 'Pos.Folge' ).
+            COLUMN->SET_LONG_TEXT( 'Pos. Folgebeleg(Lastschrift)' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Pos. Folgebeleg' ).
+
+          WHEN 'VBELN'.
+            COLUMN->SET_SHORT_TEXT( 'Faktura' ).
+            COLUMN->SET_LONG_TEXT( 'Fakturabeleg' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Fakturabeleg' ).
+
+          WHEN 'POSNR'.
+            COLUMN->SET_SHORT_TEXT( 'Fakt.Pos' ).
+            COLUMN->SET_LONG_TEXT( 'Fakturaposition' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Fakturaposition' ).
+
+          WHEN 'TR_KONNR_SC'.
+            COLUMN->SET_SHORT_TEXT( 'Transp.Kon' ).
+            COLUMN->SET_LONG_TEXT( 'Transp Kontrakt' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Transp Kontrakt' ).
+
+          WHEN 'TR_KTPNR_SC'.
+            COLUMN->SET_SHORT_TEXT( 'Tr.KonPos' ).
+            COLUMN->SET_LONG_TEXT( 'Transp Kontrakt-Position' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Transp Kontrakt-Pos' ).
+
+          WHEN 'TR_BSTMG_SC'.
+            COLUMN->SET_SHORT_TEXT( 'Tr.BestMen' ).
+            COLUMN->SET_LONG_TEXT( 'Transp Bestell-Menge' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Transp Bestell-Menge' ).
+
+          WHEN 'TR_EBELN_SC'.
+            COLUMN->SET_SHORT_TEXT( 'Tr.Bestell' ).
+            COLUMN->SET_LONG_TEXT( 'Transp Bestellung' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Transp Bestellung' ).
+
+          WHEN 'TR_EBELP_SC'.
+            COLUMN->SET_SHORT_TEXT( 'Tr.BestPos' ).
+            COLUMN->SET_LONG_TEXT( 'Transp Bestell-Position' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Transp Bestell-Pos' ).
+
+          WHEN 'TR_MBLNR_SC'.
+            COLUMN->SET_SHORT_TEXT( 'Tr.WE-Bel' ).
+            COLUMN->SET_LONG_TEXT( 'Transp WE-Beleg' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Trans WE-Beleg' ).
+
+
+          WHEN 'ENT_KONNR_SC'.
+            COLUMN->SET_SHORT_TEXT( 'Ents.Kon' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg Kontrakt' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg Kontrakt' ).
+
+          WHEN 'ENT_KTPNR_SC'.
+            COLUMN->SET_SHORT_TEXT( 'En.KonPos' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg Kontrakt-Position' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg Kontrakt-Pos' ).
+
+          WHEN 'ENT_BSTMG_SC'.
+            COLUMN->SET_SHORT_TEXT( 'En.BestMen' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg Bestell-Menge' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg Best.-Menge' ).
+
+          WHEN 'ENT_EBELN_SC'.
+            COLUMN->SET_SHORT_TEXT( 'En.Bestell' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg Bestellung' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg Bestellung' ).
+
+          WHEN 'ENT_EBELP_SC'.
+            COLUMN->SET_SHORT_TEXT( 'En.BestPos' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg Bestell-Position' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg Bestell-Pos' ).
+
+          WHEN 'ENT_MBLNR_SC'.
+            COLUMN->SET_SHORT_TEXT( 'En.WE-Bel' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg WE-Beleg' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg WE-Beleg' ).
+
+          WHEN 'TRANS_EKORG'.
+            COLUMN->SET_SHORT_TEXT( 'TransEkOrg' ).
+            COLUMN->SET_LONG_TEXT( 'Trans EkOrg' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Trans EkOrg' ).
+
+          WHEN 'TRANS_TXZ01'.
+            COLUMN->SET_SHORT_TEXT( 'Tr.TextKon' ).
+            COLUMN->SET_LONG_TEXT( 'Trans Kurztext Kontrakt' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Trans Text Kontrakt' ).
+
+          WHEN 'TRANS_WE'.
+            COLUMN->SET_SHORT_TEXT( 'Tr.WE-Wert' ).
+            COLUMN->SET_LONG_TEXT( 'Trans WE-Wert' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Trans WE-Wert' ).
+
+          WHEN 'TRANS_RE'.
+            COLUMN->SET_SHORT_TEXT( 'Tr.RE-Wert' ).
+            COLUMN->SET_LONG_TEXT( 'Trans RE-Wert)' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Trans RE-Wert' ).
+
+          WHEN 'WAERS'.
+            COLUMN->SET_SHORT_TEXT( 'Währung' ).
+            COLUMN->SET_LONG_TEXT( 'Währung' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Währung' ).
+
+          WHEN 'ENTSORG_EKORG'.
+            COLUMN->SET_SHORT_TEXT( 'Ents.EkOrg' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg EkOrg' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg EkOrg' ).
+
+          WHEN 'ENTSORG_TXZ01'.
+            COLUMN->SET_SHORT_TEXT( 'En.TextKon' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg Kurztext Kontrakt' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg Text Kontr' ).
+
+          WHEN 'ENTSORG_WE'.
+            COLUMN->SET_SHORT_TEXT( 'En.WE-Wert' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg WE-Wert' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg WE-Wert' ).
+
+          WHEN 'ENTSORG_RE'.
+            COLUMN->SET_SHORT_TEXT( 'En.RE-Wert' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorg RE-Wert)' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorg RE-Wert' ).
+
+
+          WHEN 'YY_NWNR'.
+            COLUMN->SET_SHORT_TEXT( 'Entsorg.NW' ).
+            COLUMN->SET_LONG_TEXT( 'Entsorgungsnachweis' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Entsorgungsnachw.' ).
+
+          WHEN 'YY_NOTENR'.
+            COLUMN->SET_SHORT_TEXT( 'Begl.Nr.' ).
+            COLUMN->SET_LONG_TEXT( 'Begleitscheinnummer' ).
+            COLUMN->SET_MEDIUM_TEXT( 'Begleitscheinnr.' ).
+
+          WHEN OTHERS.
+            DO 5 TIMES.
+              LV_IND = SY-INDEX.
+              CONCATENATE 'PROBE_PAR' LV_IND INTO LV_FIELD.
+              IF LV_NAME = LV_FIELD.
+                LV_TEXT_S  = LV_TEXT_M = LV_TEXT_L = LV_FIELD.
+                COLUMN->SET_SHORT_TEXT( LV_TEXT_S ).
+                COLUMN->SET_LONG_TEXT( LV_TEXT_L ).
+                COLUMN->SET_MEDIUM_TEXT( LV_TEXT_M ).
+              ENDIF.
+              CONCATENATE 'PROBE_VAL' LV_IND INTO LV_FIELD.
+              IF LV_NAME = LV_FIELD.
+                LV_TEXT_S  = LV_TEXT_M = LV_TEXT_L = LV_FIELD.
+                COLUMN->SET_SHORT_TEXT( LV_TEXT_S ).
+                COLUMN->SET_LONG_TEXT( LV_TEXT_L ).
+                COLUMN->SET_MEDIUM_TEXT( LV_TEXT_M ).
+              ENDIF.
+              CONCATENATE 'PROBE_UNI' LV_IND INTO LV_FIELD.
+              IF LV_NAME = LV_FIELD.
+                LV_TEXT_S  = LV_TEXT_M = LV_TEXT_L = LV_FIELD.
+                COLUMN->SET_SHORT_TEXT( LV_TEXT_S ).
+                COLUMN->SET_LONG_TEXT( LV_TEXT_L ).
+                COLUMN->SET_MEDIUM_TEXT( LV_TEXT_M ).
+              ENDIF.
+            ENDDO.
+
+        ENDCASE.
+
+      CATCH CX_SALV_NOT_FOUND INTO NOT_FOUND.
+    ENDTRY.
+  ENDLOOP.
+ENDFORM.
+*&---------------------------------------------------------------------*
+*&      Form  SET_MESSAGE
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*      -->P_ICON_YELLOW_LIGHT  text
+*      -->P_TEXT_F06  text
+*----------------------------------------------------------------------*
+FORM SET_MESSAGE  USING L_TEXT_ORI L_ICON_ORI L_ICON L_TEXT.
+
+
+  IF L_TEXT_ORI IS INITIAL.
+    L_ICON_ORI =  L_ICON.
+    L_TEXT_ORI =  L_TEXT.
+  ELSE.
+    IF L_ICON_ORI <> ICON_RED_LIGHT.
+      L_ICON_ORI =  L_ICON.
+    ENDIF.
+    CONCATENATE L_TEXT_ORI L_TEXT INTO L_TEXT_ORI SEPARATED BY ';'.
+  ENDIF.
+*
+*  IF <fs_maschinen>-info_text IS INITIAL.
+*    <fs_maschinen>-statusicon =  l_icon.
+*    <fs_maschinen>-info_text  =  l_text.
+*  ELSE.
+*    IF <fs_maschinen>-statusicon <> icon_red_light.
+*      <fs_maschinen>-statusicon =  l_icon.
+*    ENDIF.
+*    CONCATENATE <fs_maschinen>-info_text l_text INTO <fs_maschinen>-info_text SEPARATED BY ';'.
+*  ENDIF.
+
+ENDFORM.
+*&---------------------------------------------------------------------*
+*&      Form  ON_DOUBLE_CLICK
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*      -->P_ROW  text
+*      -->P_COLUMN  text
+*----------------------------------------------------------------------*
+FORM ON_DOUBLE_CLICK  USING    P_ROW
+                               P_COLUMN.
+
+
+  READ TABLE I_OUT INTO S_OUT  INDEX P_ROW.
+  IF SY-SUBRC = 0 AND S_OUT-ORDERNR IS NOT INITIAL.
+    SET PARAMETER ID 'EORDERNR' FIELD S_OUT-ORDERNR.
+    CALL TRANSACTION 'EWAORDER' AND SKIP FIRST SCREEN.
+  ENDIF.
+
+
+ENDFORM.
+*&---------------------------------------------------------------------*
+*&      Form  VARIANT_HELP
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*      -->P_P_LAYOUT  text
+*----------------------------------------------------------------------*
+FORM VARIANT_HELP  USING  P_VARIANT TYPE DISVARIANT.
+
+  DATA: L_EXIT,
+        L_VARIANT  TYPE DISVARIANT.
+
+  CALL FUNCTION 'REUSE_ALV_VARIANT_F4'
+    EXPORTING
+      IS_VARIANT    = P_VARIANT
+*     I_TABNAME_HEADER          =
+*     I_TABNAME_ITEM            =
+*     IT_DEFAULT_FIELDCAT       =
+      I_SAVE        = 'U'
+*     I_DISPLAY_VIA_GRID        = ' '
+    IMPORTING
+      E_EXIT        = L_EXIT
+      ES_VARIANT    = L_VARIANT
+    EXCEPTIONS
+      NOT_FOUND     = 1
+      PROGRAM_ERROR = 2
+      OTHERS        = 3.
+
+  IF SY-SUBRC <> 0.
+* Implement suitable error handling here
+  ELSE.
+    P_VARIANT = L_VARIANT.
+  ENDIF.
+
+
+ENDFORM.
+FORM CREATE_FILE.
+
+* lokal Data
+  DATA: L_TEXT       TYPE STRING,
+        L_FELD(10)   TYPE C,
+        L_CHAR01(20) TYPE C,
+        L_CHAR02(10) TYPE C,
+        L_CHAR03(10) TYPE C,
+        L_CHAR04(10) TYPE C,
+        L_CHAR05(10) TYPE C,
+        L_CHAR06(10) TYPE C,
+        L_CHAR07(10) TYPE C,
+        L_CHAR08(10) TYPE C,
+        L_CHAR09(10) TYPE C,
+        L_CHAR10(10) TYPE C,
+        L_CHAR11(10) TYPE C,
+        L_CHAR12(10) TYPE C,
+        L_CHAR13(10) TYPE C,
+        L_CHAR14(10) TYPE C,
+        L_CHAR15(10) TYPE C,
+        L_CHAR16(10) TYPE C,
+        L_CHAR17(10) TYPE C,
+        L_CHAR18(10) TYPE C,
+        L_CHAR19(10) TYPE C,
+        L_CHAR20(10) TYPE C,
+        L_CHAR21(10) TYPE C,
+        L_CHAR22(10) TYPE C,
+        L_CHAR23(10) TYPE C,
+        L_CHAR24(10) TYPE C,
+        L_CHAR25(10) TYPE C,
+        L_CHAR26(10) TYPE C,
+        L_CHAR27(10) TYPE C,
+        L_CHAR28(10) TYPE C,
+        L_NUM(2)     TYPE N.
+
+  FIELD-SYMBOLS:  <F_FELD> TYPE ANY.
+
+  CHECK I_OUT IS NOT INITIAL.    " Daten vorhanden ?
+
+* Datei erzeugen
+*  OPEN DATASET lv_file FOR OUTPUT IN TEXT MODE ENCODING DEFAULT IGNORING CONVERSION ERRORS. "    " RE_Unicode
+
+  OPEN DATASET LV_FILE FOR OUTPUT IN TEXT MODE ENCODING NON-UNICODE
+                                       WITH WINDOWS LINEFEED.
+
+  IF SY-SUBRC <> 0.
+*    l_abbr = 'X'.
+    MESSAGE TEXT-F01 TYPE 'I'.
+    RETURN.
+  ENDIF.
+
+* Überschrifft übermitteln
+  DO 96 TIMES.
+    L_NUM = SY-INDEX.
+    CONCATENATE 'TEXT-H' L_NUM INTO L_FELD.
+    ASSIGN (L_FELD) TO <F_FELD>.
+    IF L_NUM = 1.
+      L_TEXT = <F_FELD>.
+    ELSE.
+      CONCATENATE L_TEXT <F_FELD> INTO L_TEXT SEPARATED BY CON_SEP.
+    ENDIF.
+  ENDDO.
+
+  DO 31 TIMES.
+    L_NUM = SY-INDEX.
+    CONCATENATE 'TEXT-I' L_NUM INTO L_FELD.
+    ASSIGN (L_FELD) TO <F_FELD>.
+    CONCATENATE L_TEXT <F_FELD> INTO L_TEXT SEPARATED BY CON_SEP.
+  ENDDO.
+
+  TRANSFER L_TEXT TO LV_FILE.
+  IF SY-SUBRC <> 0.
+*    l_abbr  = 'X'.
+    MESSAGE TEXT-F03 TYPE 'I'.
+    RETURN.
+  ENDIF.
+  CLEAR L_TEXT.
+
+  LOOP AT I_OUT INTO S_OUT.
+
+* Daten zeilenweise übermitteln
+    WRITE: S_OUT-ORDER_DATE   TO L_CHAR01  DD/MM/YYYY,
+           S_OUT-ERDAT        TO L_CHAR02  DD/MM/YYYY,
+           S_OUT-AEDAT        TO L_CHAR03  DD/MM/YYYY,
+           S_OUT-ACTUAL_DATE  TO L_CHAR04  DD/MM/YYYY,
+           S_OUT-GROSS_WDATE  TO L_CHAR05  DD/MM/YYYY,
+           S_OUT-GROSS_WTIME  TO L_CHAR06,
+           S_OUT-GROSS_WEIGHT TO L_CHAR07 DECIMALS 1 ,
+           S_OUT-GROSS_SCALE  TO L_CHAR08 DECIMALS 1,
+           S_OUT-TARE_WDATE   TO L_CHAR09  DD/MM/YYYY,
+           S_OUT-TARE_WTIME   TO L_CHAR10,
+           S_OUT-TARE_WEIGHT  TO L_CHAR11 DECIMALS 1 ,
+           S_OUT-TARE_SCALE   TO L_CHAR12 DECIMALS 1,
+           S_OUT-NET_WEIGHT   TO L_CHAR13 DECIMALS 1,
+           S_OUT-PSTNG_DATE   TO L_CHAR14 DD/MM/YYYY,
+           S_OUT-PROBE_VAL1   TO L_CHAR15 DECIMALS 2,
+           S_OUT-PROBE_VAL2   TO L_CHAR16 DECIMALS 2,
+           S_OUT-PROBE_VAL3   TO L_CHAR17 DECIMALS 2,
+           S_OUT-PROBE_VAL4   TO L_CHAR18 DECIMALS 2,
+           S_OUT-PROBE_VAL5   TO L_CHAR19 DECIMALS 2,
+           S_OUT-TARGET_QUANTITY TO L_CHAR20  DECIMALS 2,
+           S_OUT-TR_BSTMG_SC  TO L_CHAR21 DECIMALS 1,
+           S_OUT-ENT_BSTMG_SC TO L_CHAR22 DECIMALS 1,
+           S_OUT-TRANS_WE     TO L_CHAR23 DECIMALS 2,
+           S_OUT-TRANS_RE     TO L_CHAR24 DECIMALS 2,
+           S_OUT-ENTSORG_WE   TO L_CHAR25 DECIMALS 2,
+           S_OUT-ENTSORG_RE   TO L_CHAR26 DECIMALS 2.
+
+    CONCATENATE  S_OUT-ORDERNR L_CHAR01 S_OUT-ROUTE S_OUT-HOBJNR L_CHAR02 S_OUT-ERNAM   L_CHAR03 S_OUT-AENAM
+                 S_OUT-LOEVM  S_OUT-ORDER_LAUFNR  L_CHAR04  S_OUT-WASTE_TYPE  S_OUT-SERVICE_TYPE  S_OUT-WDPLANTNR
+                 S_OUT-WASTE_WERKS  S_OUT-SDAUFNR  S_OUT-SDPOSNR  S_OUT-ADDRNR  S_OUT-SERVLOC  S_OUT-KUNNR
+                 S_OUT-SDAUFNR_NACH  S_OUT-POBJNR  S_OUT-AVVCODE_ORDER  S_OUT-/WATP/WASTEMODE  S_OUT-/WATP/WDPLANT_F
+                 S_OUT-YY_ANALYSIS_NEEDED  S_OUT-WCNT  S_OUT-STORNO  S_OUT-EXT_ID  S_OUT-WASTE  S_OUT-LICENSE_NUM
+                 S_OUT-GROSS_ID   L_CHAR05  L_CHAR06 L_CHAR07  L_CHAR08 S_OUT-TARE_ID  L_CHAR09 L_CHAR10 L_CHAR11  L_CHAR12
+                 S_OUT-WEIGHT_UNIT  L_CHAR13 S_OUT-WDPLANT  S_OUT-WERKS  S_OUT-AVVCODE_WEIGH  S_OUT-PROCESSTYPE
+                 S_OUT-POBJNR_WEIGH L_CHAR14 S_OUT-YY_FROM_AUTOWGH S_OUT-YY_BEF_BP  S_OUT-YY_BEF_ID  S_OUT-YY_IMPORT_NR  S_OUT-YY_WDPLANT_MAIN
+                 S_OUT-HAUPT_ZIEL_TXT  S_OUT-BSTKD  S_OUT-NAME1  S_OUT-NAME2   S_OUT-NAME3  S_OUT-CITY1  S_OUT-POST_CODE1
+                 S_OUT-PLTXT  S_OUT-KD_NAME1  S_OUT-KD_NAME2  S_OUT-KD_ORT S_OUT-KD_PLZ  S_OUT-LF_NAME1  S_OUT-LF_NAME2
+                 S_OUT-LF_ORT  S_OUT-LF_PLZ  S_OUT-ERZ_ID_TYPE   S_OUT-ERZ_ID_NR  S_OUT-AVV_TEXT  S_OUT-AVV_WIEG_TEXT
+                 S_OUT-ZIEL_TXT  S_OUT-ZIEL_ID_TYPE  S_OUT-ZIEL_ID_NR  S_OUT-ENTS_TXT  S_OUT-ENTS_ID_TYPE  S_OUT-ENTS_ID_NR
+                 S_OUT-PROBENNR  S_OUT-PROBE_PAR1  L_CHAR15 S_OUT-PROBE_UNI1 S_OUT-PROBE_PAR2  L_CHAR16 S_OUT-PROBE_UNI2
+                 S_OUT-PROBE_PAR3  L_CHAR17  S_OUT-PROBE_UNI3  S_OUT-PROBE_PAR4  L_CHAR18 S_OUT-PROBE_UNI4
+                 S_OUT-PROBE_PAR5  L_CHAR19  S_OUT-PROBE_UNI5 S_OUT-AUFNR  S_OUT-KTEXT  S_OUT-QUANT_YEAR L_CHAR20
+                 S_OUT-QUANTITY_UNIT S_OUT-POSNR_NACH  S_OUT-VBELN  S_OUT-POSNR S_OUT-TR_KONNR_SC S_OUT-TR_KTPNR_SC L_CHAR21
+                 S_OUT-TR_EBELN_SC  S_OUT-TR_EBELP_SC  S_OUT-TR_MBLNR_SC  S_OUT-ENT_KONNR_SC  S_OUT-ENT_KTPNR_SC  L_CHAR22
+                 S_OUT-ENT_EBELN_SC  S_OUT-ENT_EBELP_SC   S_OUT-ENT_MBLNR_SC  S_OUT-TRANS_EKORG  S_OUT-TRANS_TXZ01
+                 L_CHAR23  L_CHAR24   S_OUT-ENTSORG_EKORG  S_OUT-ENTSORG_TXZ01  L_CHAR25 L_CHAR26
+                 S_OUT-YY_NWNR  S_OUT-YY_NOTENR
+
+    INTO L_TEXT SEPARATED BY CON_SEP.
+
+    TRANSFER L_TEXT TO LV_FILE.
+    IF SY-SUBRC <> 0.
+*      l_abbr = 'X'.
+      MESSAGE TEXT-F02 TYPE 'I'.
+      RETURN.
+    ENDIF.
+    CLEAR: L_TEXT.
+
+  ENDLOOP.
+
+  CLOSE DATASET LV_FILE.
+  IF SY-SUBRC <> 0.
+*    l_abbr = 'X'.
+    MESSAGE TEXT-F04 TYPE 'I'.
+    RETURN.
+  ENDIF.
+
+ENDFORM.                    " CREATE_FILE
