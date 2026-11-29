@@ -1,0 +1,134 @@
+*&---------------------------------------------------------------------*
+*& Report Y_MM_PERIODENVERSCHIEBER
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+*&          Sicherer Wrapper für RMMMPERI / MMPV.
+*&          Ermittelt automatisch die nächste MM-Periode,
+*&          setzt MMPV_READ_NOTE Parameter.
+*&          Test- oder Echtlauf.
+*&          Protokoll von RMMMPERI wird angezeigt.
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+*& Author     : Student, Christian
+*& date       : 20.08.2026
+*& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
+*&              Sonstiges/others  ( )                  Modulpool   ( )
+*&
+*----------------------------------------------------------------------*
+* Änderungshistorie                                                    *
+* Datum      Benutzer:                  Grund                          *
+* ---------- ----------------- --------------------------------------- *
+*&---------------------------------------------------------------------*
+
+REPORT y_mm_periodenverschieber.
+
+TABLES: marv,
+        t001.
+
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE text-001.
+SELECT-OPTIONS: s_bukrs FOR t001-bukrs NO INTERVALS OBLIGATORY.
+SELECTION-SCREEN END OF BLOCK b1.
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE text-002.
+
+PARAMETERS: p_test RADIOBUTTON GROUP mode DEFAULT 'X',
+            p_real RADIOBUTTON GROUP mode.
+
+SELECTION-SCREEN END OF BLOCK b2.
+
+DATA: gv_bukrs    TYPE t001-bukrs,
+      gv_lfmon    TYPE marv-lfmon,
+      gv_lfgja    TYPE marv-lfgja,
+      gv_next_mon TYPE marv-lfmon,
+      gv_next_year TYPE marv-lfgja,
+      gv_xcomp    TYPE c LENGTH 1,
+      gv_xinco    TYPE c LENGTH 1,
+      gv_xnegq    TYPE c LENGTH 1,
+      gv_xnegv    TYPE c LENGTH 1.
+
+INITIALIZATION.
+
+  CLEAR s_bukrs.
+  s_bukrs-sign   = 'I'.
+  s_bukrs-option = 'EQ'.
+  s_bukrs-low    = '12'.
+  APPEND s_bukrs.
+  CLEAR s_bukrs.
+  s_bukrs-sign   = 'I'.
+  s_bukrs-option = 'EQ'.
+  s_bukrs-low    = '20'.
+  APPEND s_bukrs.
+
+START-OF-SELECTION.
+
+  IF p_real = 'X'.
+    gv_xcomp = 'X'.
+    CLEAR gv_xinco.
+  ELSE.
+    CLEAR gv_xcomp.
+    gv_xinco = 'X'.
+  ENDIF.
+
+  CLEAR: gv_xnegq,
+         gv_xnegv.
+
+  SET PARAMETER ID 'MMPV_READ_NOTE' FIELD sy-datum.
+
+  LOOP AT s_bukrs.
+    gv_bukrs = s_bukrs-low.
+    PERFORM get_current_period USING gv_bukrs
+                               CHANGING gv_lfmon
+                                        gv_lfgja.
+    PERFORM calc_next_period USING gv_lfmon
+                                   gv_lfgja
+                             CHANGING gv_next_mon
+                                      gv_next_year.
+    SUBMIT rmmmperi
+      WITH i_vbukr = gv_bukrs
+      WITH i_bbukr = gv_bukrs
+      WITH i_lfmon = gv_next_mon
+      WITH i_lfgja = gv_next_year
+      WITH i_xcomp = gv_xcomp
+      WITH i_xinco = gv_xinco
+      WITH i_xnegq = gv_xnegq
+      WITH i_xnegv = gv_xnegv
+      AND RETURN.
+
+  ENDLOOP.
+
+FORM get_current_period USING pv_bukrs TYPE t001-bukrs
+                        CHANGING cv_lfmon TYPE marv-lfmon
+                                 cv_lfgja TYPE marv-lfgja.
+  CLEAR: cv_lfmon,
+         cv_lfgja.
+  SELECT SINGLE lfmon lfgja
+    INTO (cv_lfmon, cv_lfgja)
+    FROM marv
+    WHERE bukrs = pv_bukrs.
+
+  IF sy-subrc <> 0.
+    MESSAGE e398(00) WITH
+      'Keine MARV-Daten für Buchungskreis'
+      pv_bukrs.
+  ENDIF.
+
+  IF cv_lfmon < '01' OR cv_lfmon > '12' OR cv_lfgja IS INITIAL.
+    MESSAGE e398(00) WITH
+      'Ungültige MM-Periode für Buchungskreis'
+      pv_bukrs.
+  ENDIF.
+
+ENDFORM.
+FORM calc_next_period USING iv_lfmon TYPE marv-lfmon
+                            iv_lfgja TYPE marv-lfgja
+                      CHANGING cv_next_mon TYPE marv-lfmon
+                               cv_next_year TYPE marv-lfgja.
+  IF iv_lfmon = '12'.
+    cv_next_mon  = '01'.
+    cv_next_year = iv_lfgja + 1.
+  ELSE.
+
+    cv_next_mon  = iv_lfmon + 1.
+    cv_next_year = iv_lfgja.
+  ENDIF.
+
+ENDFORM.
