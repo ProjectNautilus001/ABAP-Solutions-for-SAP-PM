@@ -1,0 +1,259 @@
+*&---------------------------------------------------------------------*
+*& Report Y_MM_MATBILANZ_BATCH_EXP
+*&---------------------------------------------------------------------*
+*& Fuehrt die SAP Query AQICMM==========Y_MM_MATBELANZ mit Variante aus
+*& und exportiert die klassische ABAP-Liste im Batch als Textdatei.
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+*& Author     : Student, Christian
+*& date       : 08.10.2026
+*& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
+*&              Sonstiges/others  ( )                  Modulpool   ( )
+*&
+*----------------------------------------------------------------------*
+* Änderungshistorie                                                    *
+* Datum      Benutzer:                  Grund                          *
+* ---------- ----------------- --------------------------------------- *
+*&---------------------------------------------------------------------*
+REPORT Y_MM_MATBILANZ_BATCH_EXP.
+
+TYPES: list_ascii TYPE c LENGTH 2000.
+
+TYPES: BEGIN OF ty_text_line,
+         line TYPE c LENGTH 2000,
+       END OF ty_text_line.
+
+CONSTANTS:
+  gc_report TYPE sy-repid VALUE 'AQICMM==========Y_MM_MATBELANZ'.
+
+DATA:
+  lv_filename   TYPE string,
+  lt_list       TYPE TABLE OF abaplist,
+  lt_text       TYPE TABLE OF ty_text_line,
+  lt_ascii      TYPE STANDARD TABLE OF list_ascii WITH DEFAULT KEY,
+  lv_ascii_line TYPE list_ascii,
+  lv_text       TYPE ty_text_line,
+  lv_msg        TYPE string,
+  lv_dir_len    TYPE i,
+  lv_last_char  TYPE c LENGTH 1,
+  lv_date_line  TYPE string,
+  lv_variant    TYPE varid-variant.
+
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME.
+PARAMETERS:
+  p_var  TYPE raldb_vari OBLIGATORY,
+  p_test TYPE c AS CHECKBOX DEFAULT abap_false USER-COMMAND test,
+  p_dir  TYPE string LOWER CASE OBLIGATORY,
+  p_file TYPE c LENGTH 100 LOWER CASE
+         DEFAULT 'MM Matbelanz.txt' OBLIGATORY.
+SELECTION-SCREEN END OF BLOCK b1.
+
+START-OF-SELECTION.
+  PERFORM check_variant.
+  PERFORM build_filename.
+  PERFORM export_report_to_txt.
+
+*---------------------------------------------------------------------*
+* Variante pruefen
+*---------------------------------------------------------------------*
+FORM check_variant.
+  CLEAR lv_variant.
+
+  SELECT SINGLE variant
+    INTO lv_variant
+    FROM varid
+    WHERE report  = gc_report
+      AND variant = p_var.
+
+  IF sy-subrc <> 0.
+    MESSAGE 'Die angegebene Query-Variante wurde nicht gefunden'
+      TYPE 'E'.
+  ENDIF.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* Vollstaendigen Dateinamen bilden
+*---------------------------------------------------------------------*
+FORM build_filename.
+  lv_dir_len = STRLEN( p_dir ).
+
+  IF lv_dir_len > 0.
+    lv_last_char = p_dir+lv_dir_len - 1.
+
+    IF lv_last_char <> '\' AND lv_last_char <> '/'.
+      CONCATENATE p_dir '\' INTO p_dir.
+    ENDIF.
+  ENDIF.
+
+  CONCATENATE p_dir p_file INTO lv_filename.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* Query ausfuehren und Liste exportieren
+*---------------------------------------------------------------------*
+FORM export_report_to_txt.
+  REFRESH: lt_list, lt_ascii, lt_text.
+
+  CALL FUNCTION 'LIST_FREE_MEMORY'.
+
+  SUBMIT (gc_report)
+    USING SELECTION-SET p_var
+    EXPORTING LIST TO MEMORY
+    AND RETURN.
+
+  CALL FUNCTION 'LIST_FROM_MEMORY'
+    TABLES
+      listobject = lt_list
+    EXCEPTIONS
+      not_found  = 1
+      OTHERS     = 2.
+
+  IF sy-subrc <> 0.
+    MESSAGE 'Fehler beim Lesen der Ergebnisliste aus dem Speicher'
+      TYPE 'E'.
+  ENDIF.
+
+  PERFORM convert_list_to_text.
+
+  CALL FUNCTION 'LIST_FREE_MEMORY'.
+
+  IF p_test = abap_true.
+    PERFORM display_preview.
+  ELSE.
+    PERFORM create_txt_file.
+  ENDIF.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* ABAP-Liste in Textzeilen umwandeln
+*---------------------------------------------------------------------*
+FORM convert_list_to_text.
+  REFRESH: lt_ascii, lt_text.
+
+  CALL FUNCTION 'LIST_TO_ASCI'
+    TABLES
+      listasci   = lt_ascii
+      listobject = lt_list
+    EXCEPTIONS
+      empty_list         = 1
+      list_index_invalid = 2
+      OTHERS             = 3.
+
+  IF sy-subrc <> 0.
+    MESSAGE ID sy-msgid TYPE 'E' NUMBER sy-msgno
+      WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4.
+  ENDIF.
+
+  LOOP AT lt_ascii INTO lv_ascii_line.
+    CLEAR lv_text.
+    lv_text-line = lv_ascii_line.
+    APPEND lv_text TO lt_text.
+  ENDLOOP.
+
+  IF lt_text[] IS INITIAL.
+    MESSAGE 'Die Query hat keine exportierbare ABAP-Liste erzeugt'
+      TYPE 'E'.
+  ENDIF.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* Testmodus: Vorschau anzeigen
+*---------------------------------------------------------------------*
+FORM display_preview.
+  WRITE: / 'Testmodus - Vorschau der zu exportierenden Daten:'.
+  WRITE: / 'Query:', gc_report.
+  WRITE: / 'Variante:', p_var.
+  WRITE: / 'Zieldatei:', lv_filename.
+  ULINE.
+
+  PERFORM build_date_line.
+  WRITE: / lv_date_line.
+
+  LOOP AT lt_text INTO lv_text.
+    WRITE: / lv_text-line.
+  ENDLOOP.
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* Erste Dateizeile aufbauen
+*---------------------------------------------------------------------*
+FORM build_date_line.
+
+  DATA:
+    lv_date TYPE c LENGTH 10,
+    lv_time TYPE c LENGTH 8.
+
+  CONCATENATE sy-datum+6(2)
+              sy-datum+4(2)
+              sy-datum(4)
+         INTO lv_date
+         SEPARATED BY '.'.
+
+  CONCATENATE sy-uzeit(2)
+              sy-uzeit+2(2)
+              sy-uzeit+4(2)
+         INTO lv_time
+         SEPARATED BY ':'.
+
+  CONCATENATE
+    'Export wurde erstellt durch ABAP-Report'
+    sy-repid
+    'mit Query-Report'
+    gc_report
+    'Variante'
+    p_var
+    'am'
+    lv_date
+    lv_time
+    INTO lv_date_line
+    SEPARATED BY space.
+
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* Textdatei auf dem Applikationsserver erzeugen
+*---------------------------------------------------------------------*
+FORM create_txt_file.
+  PERFORM build_date_line.
+
+  OPEN DATASET lv_filename
+    FOR OUTPUT
+    IN LEGACY TEXT MODE
+    CODE PAGE '1100'
+    WITH SMART LINEFEED
+    MESSAGE lv_msg
+    IGNORING CONVERSION ERRORS.
+
+  IF sy-subrc <> 0.
+    MESSAGE lv_msg TYPE 'E'.
+  ENDIF.
+
+  TRANSFER lv_date_line TO lv_filename.
+
+  IF sy-subrc <> 0.
+    CLOSE DATASET lv_filename.
+    MESSAGE 'Fehler beim Schreiben der Erstellungszeile' TYPE 'E'.
+  ENDIF.
+
+  LOOP AT lt_text INTO lv_text.
+    TRANSFER lv_text-line TO lv_filename.
+
+    IF sy-subrc <> 0.
+      CLOSE DATASET lv_filename.
+      MESSAGE 'Fehler beim Schreiben der Listenausgabe' TYPE 'E'.
+    ENDIF.
+  ENDLOOP.
+
+  CLOSE DATASET lv_filename.
+
+  IF sy-subrc <> 0.
+    MESSAGE 'Fehler beim Schliessen der Ausgabedatei' TYPE 'E'.
+  ENDIF.
+
+  MESSAGE 'Datei wurde erfolgreich erstellt' TYPE 'S'.
+
+  WRITE: / 'Datei wurde erfolgreich erstellt:', lv_filename.
+  WRITE: / 'Query:', gc_report.
+  WRITE: / 'Variante:', p_var.
+  WRITE: / 'Codepage:', '1100'.
+ENDFORM.
