@@ -1,0 +1,592 @@
+REPORT ypm_masterliste_v2
+       MESSAGE-ID zp
+       LINE-SIZE  170
+       LINE-COUNT 58
+       NO STANDARD PAGE HEADING.
+************************************************************************
+* Author     : S. Poguntke, Tel. +49-0170-3236278
+* Datum      : 02/2019
+* Reportart  : Report    (X)     Batch-Input ( )      Include   ( )
+*              Sonstiges/others  ( )                  Modulpool   ( )
+* Änderungen : Zeichen/Datum              Art der Änderung
+************************************************************************
+* Download PW Fibel
+* Merkmalswerte und Stammdaten von technischen Plätzen herunterladen
+************************************************************************
+*& ÄNDERUNG
+*& 26.10.2026 C.Student (ZD4)
+*& Klasse PW_STAMMDATEN geändert auf PW_STAMMDATEN_V2
+*& Datei Exp. angepasst.
+*& Performance-Optimierung
+*& - Merkmalswerte, Status, Adressen, Text übergeordneter Platz per
+*&   Bulk-Select + Hash-/Sorted-Tables statt SELECT SINGLE / READ im Loop
+*& - CSV-Zeilen direkt als String (kein dynamisches ASSIGN, kein
+*&   Limit von 45 Merkmalen mehr)
+*& - toter Code (ALV, Summenliste, ungenutzte Forms/Variablen) entfernt
+************************************************************************
+
+TYPE-POOLS: abap.
+
+TABLES: iflo, klah.   "nur für SELECT-OPTIONS (F4-Hilfe / Varianten)
+
+*----------------------------------------------------------------------*
+* Konstanten
+*----------------------------------------------------------------------*
+CONSTANTS: gc_klart       TYPE klah-klart VALUE '003',   "Techn. Platz
+           gc_statu_frei  TYPE klah-statu VALUE '1',     "Klasse freigegeben
+           gc_class_stamm TYPE klah-class VALUE 'PW_STAMMDATEN_V2',
+           gc_stat_loesch TYPE j_status   VALUE 'I0076', "Löschvormerkung
+           gc_sep         TYPE c          VALUE ';'.
+
+*----------------------------------------------------------------------*
+* Typen
+*----------------------------------------------------------------------*
+TYPES: BEGIN OF ty_class,
+         clint TYPE klah-clint,
+         class TYPE klah-class,
+       END OF ty_class,
+
+       BEGIN OF ty_wert,              "Merkmalswert je Objekt
+         objek TYPE objnum,
+         atinn TYPE atinn,
+         atwrt TYPE atwrt,
+       END OF ty_wert,
+
+       BEGIN OF ty_tp,
+         tplnr TYPE tplnr,
+       END OF ty_tp,
+
+       BEGIN OF ty_tplnr,
+         tplnr TYPE tplnr,
+         pltxt TYPE pltxt,            "Platzbezeichnung
+         tplma TYPE tplma,
+         tptxt TYPE pltxt,            "übergeordnete Platzbezeichnung
+         objnr TYPE j_objnr,
+         adrnr TYPE adrnr,
+         fltyp TYPE fltyp,
+         stort TYPE stort,
+         kostl TYPE kostl,
+         eqfnr TYPE eqfnr,
+         statu TYPE atwrt,
+         name  TYPE ad_name1,
+         plz   TYPE ad_pstcd1,
+         ort   TYPE ad_city1,
+         str   TYPE ad_street,
+       END OF ty_tplnr,
+
+       BEGIN OF ty_stat,              "Status je Objekt (aufbereitet)
+         objnr TYPE j_objnr,
+         stat  TYPE j_status,         "kleinster aktiver Systemstatus
+         del   TYPE abap_bool,        "Löschvormerkung gesetzt
+       END OF ty_stat,
+
+       BEGIN OF ty_status,            "Statustexte
+         estat TYPE j_status,
+         txt04 TYPE tj02t-txt04,
+         txt30 TYPE tj02t-txt30,
+       END OF ty_status,
+
+       BEGIN OF ty_ptxt,              "Text übergeordneter Platz
+         tplnr TYPE tplnr,
+         pltxt TYPE pltxt,
+       END OF ty_ptxt,
+
+       BEGIN OF ty_adrc,
+         addrnumber TYPE adrc-addrnumber,
+         date_from  TYPE adrc-date_from,
+         nation     TYPE adrc-nation,
+         name1      TYPE adrc-name1,
+         street     TYPE adrc-street,
+         house_num1 TYPE adrc-house_num1,
+         city1      TYPE adrc-city1,
+         post_code1 TYPE adrc-post_code1,
+       END OF ty_adrc,
+
+       BEGIN OF ty_adr,
+         addrnumber TYPE adrc-addrnumber,
+       END OF ty_adr,
+
+       tt_wert   TYPE STANDARD TABLE OF ty_wert  WITH DEFAULT KEY,
+       tt_wert_h TYPE HASHED TABLE OF ty_wert
+                      WITH UNIQUE KEY objek atinn,
+       tt_tp     TYPE STANDARD TABLE OF ty_tp    WITH DEFAULT KEY,
+       tt_tplnr  TYPE STANDARD TABLE OF ty_tplnr WITH DEFAULT KEY,
+       tt_stat   TYPE HASHED TABLE OF ty_stat
+                      WITH UNIQUE KEY objnr,
+       tt_merk   TYPE STANDARD TABLE OF v_mkm_zu_kls_bez WITH DEFAULT KEY.
+
+*----------------------------------------------------------------------*
+* Globale Daten
+*----------------------------------------------------------------------*
+DATA: gt_class  TYPE STANDARD TABLE OF ty_class WITH DEFAULT KEY,
+      gt_status TYPE HASHED TABLE OF ty_status WITH UNIQUE KEY estat,
+      gv_files  TYPE i.
+
+*----------------------------------------------------------------------*
+* Selektionsbild (Namen unverändert wegen bestehender Varianten)
+*----------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-001.
+SELECT-OPTIONS: so_tplnr FOR iflo-tplnr,
+                so_class FOR klah-class NO INTERVALS OBLIGATORY.
+SELECTION-SCREEN END OF BLOCK b1.
+
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE TEXT-005.
+PARAMETERS: p_file TYPE draw-filep OBLIGATORY.
+SELECTION-SCREEN END OF BLOCK b2.
+
+*----------------------------------------------------------------------*
+* Verarbeitung
+*----------------------------------------------------------------------*
+START-OF-SELECTION.
+
+  PERFORM indikator_anzeigen USING 45 TEXT-t01.
+
+* Klassen selektieren
+  SELECT clint class FROM klah INTO TABLE gt_class
+         WHERE class IN so_class
+           AND klart = gc_klart
+           AND statu = gc_statu_frei.
+  SORT gt_class BY clint.
+
+* Statustexte (einmalig)
+  SELECT istat txt04 txt30 FROM tj02t INTO TABLE gt_status
+         WHERE spras = sy-langu.
+
+END-OF-SELECTION.
+
+  PERFORM indikator_anzeigen USING 99 TEXT-t03.
+
+  PERFORM klassen_verarbeiten.
+
+  IF gv_files = 0.
+    MESSAGE i899(29) WITH TEXT-f01.
+  ENDIF.
+
+
+*&---------------------------------------------------------------------*
+*&      Form  klassen_verarbeiten
+*&---------------------------------------------------------------------*
+FORM klassen_verarbeiten.
+
+  DATA: lv_anz  TYPE i,
+        lv_proz TYPE i.
+  FIELD-SYMBOLS: <ls_class> TYPE ty_class.
+
+  DESCRIBE TABLE gt_class LINES lv_anz.
+
+  LOOP AT gt_class ASSIGNING <ls_class>.
+
+    lv_proz = ( sy-tabix * 50 / lv_anz ) + 10.
+    PERFORM indikator_anzeigen USING lv_proz TEXT-t03.
+
+    PERFORM klasse_verarbeiten USING <ls_class>.
+
+  ENDLOOP.
+
+ENDFORM.                    "klassen_verarbeiten
+
+
+*&---------------------------------------------------------------------*
+*&      Form  klasse_verarbeiten
+*&---------------------------------------------------------------------*
+*       Eine Klasse: Daten lesen, CSV-Zeilen bauen, Datei schreiben
+*----------------------------------------------------------------------*
+FORM klasse_verarbeiten USING is_class TYPE ty_class.
+
+  DATA: lt_raw    TYPE tt_wert,
+        lt_wert   TYPE tt_wert_h,
+        lt_tplnr  TYPE tt_tplnr,
+        lt_stat   TYPE tt_stat,
+        lt_merk   TYPE tt_merk,
+        lt_lines  TYPE string_table,
+        lv_header TYPE string,
+        lv_line   TYPE string,
+        lv_objek  TYPE objnum,
+        lv_wert   TYPE atwrt.
+
+  FIELD-SYMBOLS: <ls_raw>    TYPE ty_wert,
+                 <ls_wert>   TYPE ty_wert,
+                 <ls_tplnr>  TYPE ty_tplnr,
+                 <ls_stat>   TYPE ty_stat,
+                 <ls_status> TYPE ty_status,
+                 <ls_merk>   TYPE v_mkm_zu_kls_bez.
+
+* ---- 1. Merkmalswerte + Plätze ermitteln ------------------------------
+* Weg 1: direkt über KSSKAUSP (OBJEK = TPLNR)
+  SELECT objek atinn atwrt FROM ksskausp INTO TABLE lt_raw
+         WHERE objek IN so_tplnr
+           AND clint = is_class-clint
+           AND klart = gc_klart.
+  SORT lt_raw BY objek atinn atwrt.
+
+  PERFORM plaetze_lesen USING lt_raw CHANGING lt_tplnr.
+
+* Weg 2 (Poguntke): Im SWD wurde 08/2019 die Änderungsbelegschreibung
+* für TP aktiviert aber nicht transportiert -> Werte über INOB ermitteln
+  IF lt_tplnr IS INITIAL.
+
+    SELECT a~objek b~atinn b~atwrt
+           FROM inob AS a
+           INNER JOIN ksskausp AS b
+                   ON a~cuobj = b~objek
+                  AND a~klart = b~klart
+           INTO TABLE lt_raw
+           WHERE a~objek IN so_tplnr
+             AND b~clint = is_class-clint
+             AND b~klart = gc_klart.
+    SORT lt_raw BY objek atinn atwrt.
+
+    PERFORM plaetze_lesen USING lt_raw CHANGING lt_tplnr.
+
+  ENDIF.
+
+  CHECK lt_tplnr IS NOT INITIAL.
+
+* ---- 2. Merkmale der Klasse = Spalten ---------------------------------
+  SELECT * FROM v_mkm_zu_kls_bez INTO TABLE lt_merk
+         WHERE clint = is_class-clint
+           AND klart = gc_klart.
+  SORT lt_merk.            "Spaltenreihenfolge wie bisher (Standardschlüssel)
+
+* ---- 3. Werte in Hash-Tabelle (bei Doppelten gewinnt der erste) -------
+  LOOP AT lt_raw ASSIGNING <ls_raw>.
+    INSERT <ls_raw> INTO TABLE lt_wert.      "Duplikat -> sy-subrc 4, ok
+  ENDLOOP.
+
+* ---- 4. Zusatzdaten per Bulk-Select -----------------------------------
+  PERFORM status_lesen CHANGING lt_tplnr lt_stat.
+
+  IF is_class-class = gc_class_stamm.
+    PERFORM adressen_lesen CHANGING lt_tplnr.
+  ENDIF.
+
+  PERFORM text_uebergeordnet CHANGING lt_tplnr.
+
+* ---- 5. Überschrift (einmal pro Klasse) -------------------------------
+  IF is_class-class = gc_class_stamm.
+    CONCATENATE TEXT-t10 TEXT-t11 TEXT-t14 TEXT-t15 TEXT-t16 TEXT-t22
+                TEXT-t17 TEXT-t18 TEXT-t19 TEXT-t20 TEXT-t21
+           INTO lv_header SEPARATED BY gc_sep.
+  ELSE.
+    CONCATENATE TEXT-t10 TEXT-t11 TEXT-t12 TEXT-t13 TEXT-t14 TEXT-t17
+           INTO lv_header SEPARATED BY gc_sep.
+  ENDIF.
+
+  LOOP AT lt_merk ASSIGNING <ls_merk>.
+    CONCATENATE lv_header <ls_merk>-atbez INTO lv_header
+                SEPARATED BY gc_sep.
+  ENDLOOP.
+
+* ---- 6. Datenzeilen ---------------------------------------------------
+  LOOP AT lt_tplnr ASSIGNING <ls_tplnr>.
+
+*   Status ermitteln, Löschvormerkung überspringen
+    READ TABLE lt_stat ASSIGNING <ls_stat>
+         WITH TABLE KEY objnr = <ls_tplnr>-objnr.
+    IF sy-subrc = 0.
+      IF <ls_stat>-del = abap_true.
+        CONTINUE.
+      ENDIF.
+      READ TABLE gt_status ASSIGNING <ls_status>
+           WITH TABLE KEY estat = <ls_stat>-stat.
+      IF sy-subrc = 0.
+        <ls_tplnr>-statu = <ls_status>-txt30.
+      ELSE.
+        <ls_tplnr>-statu = <ls_stat>-stat+1(4).
+      ENDIF.
+    ENDIF.
+
+*   Stammdatenspalten
+    IF is_class-class = gc_class_stamm.
+      CONCATENATE <ls_tplnr>-tplnr <ls_tplnr>-pltxt <ls_tplnr>-fltyp
+                  <ls_tplnr>-statu <ls_tplnr>-stort <ls_tplnr>-kostl
+                  <ls_tplnr>-eqfnr <ls_tplnr>-name  <ls_tplnr>-plz
+                  <ls_tplnr>-ort   <ls_tplnr>-str
+             INTO lv_line SEPARATED BY gc_sep.
+    ELSE.
+      CONCATENATE <ls_tplnr>-tplnr <ls_tplnr>-pltxt <ls_tplnr>-tplma
+                  <ls_tplnr>-tptxt <ls_tplnr>-fltyp <ls_tplnr>-eqfnr
+             INTO lv_line SEPARATED BY gc_sep.
+    ENDIF.
+
+*   Merkmalswerte: Direktzugriff per Hash-Key
+    lv_objek = <ls_tplnr>-tplnr.
+
+    LOOP AT lt_merk ASSIGNING <ls_merk>.
+      READ TABLE lt_wert ASSIGNING <ls_wert>
+           WITH TABLE KEY objek = lv_objek
+                          atinn = <ls_merk>-atinn.
+      IF sy-subrc = 0.
+        lv_wert = <ls_wert>-atwrt.
+      ELSE.
+        CLEAR lv_wert.
+      ENDIF.
+      CONCATENATE lv_line lv_wert INTO lv_line SEPARATED BY gc_sep.
+    ENDLOOP.
+
+    APPEND lv_line TO lt_lines.
+
+  ENDLOOP.
+
+* ---- 7. Datei schreiben (nur wenn Zeilen vorhanden) -------------------
+  IF lt_lines IS NOT INITIAL.
+    PERFORM datei_ausgeben USING is_class lv_header lt_lines.
+  ENDIF.
+
+ENDFORM.                    "klasse_verarbeiten
+
+
+*&---------------------------------------------------------------------*
+*&      Form  plaetze_lesen
+*&---------------------------------------------------------------------*
+*       Technische Plätze (IFLO) zu den gefundenen Objekten lesen.
+*       it_raw muss nach OBJEK sortiert sein.
+*----------------------------------------------------------------------*
+FORM plaetze_lesen USING    it_raw   TYPE tt_wert
+                   CHANGING ct_tplnr TYPE tt_tplnr.
+
+  DATA: lt_tp   TYPE tt_tp,
+        ls_tp   TYPE ty_tp,
+        lv_last TYPE objnum.
+  FIELD-SYMBOLS: <ls_raw> TYPE ty_wert.
+
+  CLEAR ct_tplnr.
+
+  LOOP AT it_raw ASSIGNING <ls_raw>.
+    IF <ls_raw>-objek <> lv_last.            "distinkte Objekte
+      lv_last     = <ls_raw>-objek.
+      ls_tp-tplnr = <ls_raw>-objek.
+      APPEND ls_tp TO lt_tp.
+    ENDIF.
+  ENDLOOP.
+
+  CHECK lt_tp IS NOT INITIAL.
+
+  SELECT tplnr pltxt tplma objnr adrnr fltyp stort kostl eqfnr
+         FROM iflo
+         INTO CORRESPONDING FIELDS OF TABLE ct_tplnr
+         FOR ALL ENTRIES IN lt_tp
+         WHERE tplnr = lt_tp-tplnr.
+
+  SORT ct_tplnr BY tplnr.
+
+ENDFORM.                    "plaetze_lesen
+
+
+*&---------------------------------------------------------------------*
+*&      Form  status_lesen
+*&---------------------------------------------------------------------*
+*       Aktive Systemstatus (ohne Anwenderstatus 'E...') je Objekt:
+*       kleinster Status + Kennzeichen Löschvormerkung (I0076)
+*----------------------------------------------------------------------*
+FORM status_lesen CHANGING ct_tplnr TYPE tt_tplnr
+                           ct_stat  TYPE tt_stat.
+
+  TYPES: BEGIN OF lty_jest,
+           objnr TYPE j_objnr,
+           stat  TYPE j_status,
+         END OF lty_jest.
+
+  DATA: lt_jest TYPE STANDARD TABLE OF lty_jest WITH DEFAULT KEY,
+        ls_stat TYPE ty_stat.
+  FIELD-SYMBOLS: <ls_jest> TYPE lty_jest,
+                 <ls_stat> TYPE ty_stat.
+
+  CLEAR ct_stat.
+
+  SELECT objnr stat FROM jest INTO TABLE lt_jest
+         FOR ALL ENTRIES IN ct_tplnr
+         WHERE objnr = ct_tplnr-objnr
+           AND inact = space
+           AND stat NOT LIKE 'E%'.
+
+  SORT lt_jest BY objnr stat.
+
+  LOOP AT lt_jest ASSIGNING <ls_jest>.
+
+    READ TABLE ct_stat ASSIGNING <ls_stat>
+         WITH TABLE KEY objnr = <ls_jest>-objnr.
+    IF sy-subrc <> 0.
+      CLEAR ls_stat.
+      ls_stat-objnr = <ls_jest>-objnr.
+      ls_stat-stat  = <ls_jest>-stat.        "erster = kleinster (wie Original)
+      INSERT ls_stat INTO TABLE ct_stat ASSIGNING <ls_stat>.
+    ENDIF.
+
+    IF <ls_jest>-stat = gc_stat_loesch.
+      <ls_stat>-del = abap_true.
+    ENDIF.
+
+  ENDLOOP.
+
+ENDFORM.                    "status_lesen
+
+
+*&---------------------------------------------------------------------*
+*&      Form  adressen_lesen
+*&---------------------------------------------------------------------*
+*       Adressdaten aller Plätze in einem Select (statt SELECT SINGLE
+*       je Platz)
+*----------------------------------------------------------------------*
+FORM adressen_lesen CHANGING ct_tplnr TYPE tt_tplnr.
+
+  DATA: lt_adr  TYPE STANDARD TABLE OF ty_adr  WITH DEFAULT KEY,
+        ls_adr  TYPE ty_adr,
+        lt_adrc TYPE STANDARD TABLE OF ty_adrc WITH DEFAULT KEY.
+  FIELD-SYMBOLS: <ls_tplnr> TYPE ty_tplnr,
+                 <ls_adrc>  TYPE ty_adrc.
+
+  LOOP AT ct_tplnr ASSIGNING <ls_tplnr> WHERE adrnr IS NOT INITIAL.
+    ls_adr-addrnumber = <ls_tplnr>-adrnr.
+    APPEND ls_adr TO lt_adr.
+  ENDLOOP.
+
+  CHECK lt_adr IS NOT INITIAL.
+
+  SELECT addrnumber date_from nation name1 street house_num1
+         city1 post_code1
+         FROM adrc INTO TABLE lt_adrc
+         FOR ALL ENTRIES IN lt_adr
+         WHERE addrnumber = lt_adr-addrnumber.
+
+  SORT lt_adrc BY addrnumber date_from nation.
+  DELETE ADJACENT DUPLICATES FROM lt_adrc COMPARING addrnumber.
+
+  LOOP AT ct_tplnr ASSIGNING <ls_tplnr> WHERE adrnr IS NOT INITIAL.
+
+    READ TABLE lt_adrc ASSIGNING <ls_adrc>
+         WITH KEY addrnumber = <ls_tplnr>-adrnr BINARY SEARCH.
+    IF sy-subrc = 0.
+      <ls_tplnr>-name = <ls_adrc>-name1.
+      CONCATENATE <ls_adrc>-street <ls_adrc>-house_num1
+             INTO <ls_tplnr>-str.
+      <ls_tplnr>-ort  = <ls_adrc>-city1.
+      <ls_tplnr>-plz  = <ls_adrc>-post_code1.
+    ENDIF.
+
+  ENDLOOP.
+
+ENDFORM.                    "adressen_lesen
+
+
+*&---------------------------------------------------------------------*
+*&      Form  text_uebergeordnet
+*&---------------------------------------------------------------------*
+*       Bezeichnung des übergeordneten Platzes in einem Select
+*----------------------------------------------------------------------*
+FORM text_uebergeordnet CHANGING ct_tplnr TYPE tt_tplnr.
+
+  DATA: lt_tp   TYPE tt_tp,
+        ls_tp   TYPE ty_tp,
+        lt_ptxt TYPE HASHED TABLE OF ty_ptxt WITH UNIQUE KEY tplnr.
+  FIELD-SYMBOLS: <ls_tplnr> TYPE ty_tplnr,
+                 <ls_ptxt>  TYPE ty_ptxt.
+
+  LOOP AT ct_tplnr ASSIGNING <ls_tplnr>.
+*   Vorbelegung wie im Original (dort kam tptxt positional aus dem
+*   zweiten PLTXT im SELECT auf IFLO) - bleibt, wenn kein Text gefunden
+    <ls_tplnr>-tptxt = <ls_tplnr>-pltxt.
+    IF <ls_tplnr>-tplma IS NOT INITIAL.
+      ls_tp-tplnr = <ls_tplnr>-tplma.
+      APPEND ls_tp TO lt_tp.
+    ENDIF.
+  ENDLOOP.
+
+  CHECK lt_tp IS NOT INITIAL.
+
+  SELECT tplnr pltxt FROM iflotx INTO TABLE lt_ptxt
+         FOR ALL ENTRIES IN lt_tp
+         WHERE tplnr = lt_tp-tplnr
+           AND spras = sy-langu.
+
+  LOOP AT ct_tplnr ASSIGNING <ls_tplnr> WHERE tplma IS NOT INITIAL.
+    READ TABLE lt_ptxt ASSIGNING <ls_ptxt>
+         WITH TABLE KEY tplnr = <ls_tplnr>-tplma.
+    IF sy-subrc = 0.
+      <ls_tplnr>-tptxt = <ls_ptxt>-pltxt.
+    ENDIF.
+  ENDLOOP.
+
+ENDFORM.                    "text_uebergeordnet
+
+
+*&---------------------------------------------------------------------*
+*&      Form  datei_ausgeben
+*&---------------------------------------------------------------------*
+FORM datei_ausgeben USING is_class  TYPE ty_class
+                          iv_header TYPE string
+                          it_lines  TYPE string_table.
+
+  DATA: lv_datei TYPE filep,
+        lv_file  TYPE fileextern.
+  FIELD-SYMBOLS: <lv_line> TYPE string.
+
+* Dateiname bestimmen
+  IF is_class-class = gc_class_stamm.
+    CONCATENATE p_file 'PW_STAMMDATEN.CSV' INTO lv_datei.
+  ELSE.
+    CONCATENATE p_file is_class-class '.CSV' INTO lv_datei.
+  ENDIF.
+
+  lv_file = lv_datei.
+
+* Berechtigung prüfen - bei Fehler nicht schreiben
+  CALL FUNCTION 'AUTHORITY_CHECK_DATASET'
+    EXPORTING
+      activity         = 'WRITE'
+      filename         = lv_file
+    EXCEPTIONS
+      no_authority     = 1
+      activity_unknown = 2
+      OTHERS           = 3.
+  IF sy-subrc <> 0.
+    MESSAGE i800(29) WITH is_class-class.
+    RETURN.
+  ENDIF.
+
+  OPEN DATASET lv_datei FOR OUTPUT IN TEXT MODE ENCODING NON-UNICODE
+                        WITH WINDOWS LINEFEED.
+  IF sy-subrc <> 0.
+    OPEN DATASET lv_datei FOR OUTPUT IN TEXT MODE ENCODING NON-UNICODE
+                          IGNORING CONVERSION ERRORS.
+  ENDIF.
+  IF sy-subrc <> 0.
+    OPEN DATASET lv_datei FOR OUTPUT IN TEXT MODE ENCODING DEFAULT.
+  ENDIF.
+  IF sy-subrc <> 0.
+    MESSAGE i800(29) WITH is_class-class.
+    RETURN.
+  ENDIF.
+
+  TRANSFER iv_header TO lv_datei.
+
+  LOOP AT it_lines ASSIGNING <lv_line>.
+    TRANSFER <lv_line> TO lv_datei.
+  ENDLOOP.
+
+  CLOSE DATASET lv_datei.
+
+  IF sy-subrc <> 0.
+    MESSAGE i800(29) WITH is_class-class.
+  ELSE.
+    gv_files = gv_files + 1.
+    WRITE: /01 lv_datei, TEXT-t02.
+  ENDIF.
+
+ENDFORM.                    "datei_ausgeben
+
+
+*&---------------------------------------------------------------------*
+*&      Form  indikator_anzeigen
+*&---------------------------------------------------------------------*
+FORM indikator_anzeigen USING iv_proz TYPE i
+                              iv_text TYPE csequence.
+
+  CALL FUNCTION 'SAPGUI_PROGRESS_INDICATOR'
+    EXPORTING
+      percentage = iv_proz
+      text       = iv_text
+    EXCEPTIONS
+      OTHERS     = 1.
+
+ENDFORM.                    "indikator_anzeigen
