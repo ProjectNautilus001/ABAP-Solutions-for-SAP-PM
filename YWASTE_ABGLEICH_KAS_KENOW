@@ -1,0 +1,2478 @@
+*&---------------------------------------------------------------------*
+*& Report YWASTE_ABGLEICH_SEEHAUSEN_KENOW
+*&---------------------------------------------------------------------*
+*& Zweck:
+*&   Regelmäßiger Abgleich der Wiegevorgänge "Ausgang"
+*&   gegen die Wiegevorgänge "Eingang" (Entsorgung bei
+*&   KENOW) aus dem SAP Waste and Recycling Addon.
+*&
+*&   Quelltabelle: EWA_WA_WEIGHPROC
+*&     - PROCESSTYPE  = 'A' (Ausgang) / 'E' (Eingang)
+*&     - WDPLANT      = Standort, u.a. 'SEEHAUSEN_KA', 'FARGE_KA', 'KENOW_KVA'
+*&     - Ausgang      = WDPLANT IN S_AUSWRK ('SEEHAUSEN_KA'/'FARGE_KA') + PROCESSTYPE 'A'
+*&                      (nach KENOW liefern LKW sowohl aus Seehausen als auch aus
+*&                      Farge, SD-Vertrag 601000097 bzw. 601000098)
+*&     - Eingang KENOW = WDPLANT 'KENOW_KVA'     + PROCESSTYPE 'E'
+*&     - STORNO = 'X' kennzeichnet stornierte Wiegungen -> ausschließen
+*&
+*&   Geprüfte, aber NICHT geeignete Verknüpfungsfelder in
+*&   EWA_WA_WEIGHPROC: SCHNR und RECNWAKEY sind durchgängig 0,
+*&   WEIGHINGNR_LEAD referenziert nur den eigenen Datensatz (außer bei
+*&   Splittwiegungen). Es gibt KEIN direktes Referenzfeld
+*&   zwischen Ausgang und Eingang, die Zuordnung erfolgt heuristisch:
+*&     1. LICENSE_NUM (Kfz-Kennzeichen, normalisiert)
+*&     2. Zeitfenster (Eingang liegt zeitlich nach dem Ausgang)
+*&     3. Gewichtsplausibilität (NETTO_WEIGHT nahezu identisch; die
+*&        Felder GROSS_WEIGHT/TARE_WEIGHT/NET_WEIGHT sind in diesem
+*&        System ungenutzt und durchgängig 0, siehe Eingänge_Ausgänge.xlsx)
+*&
+*&   Sollte künftig doch ein Referenzfeld auffallen (z.B. über einen
+*&   Custom-Ausbau von WATP), Schritt 1 in PERFORM match_data
+*&   entsprechend vorziehen und die Heuristik nur noch als Fallback
+*&   für Lücken nutzen.
+*&
+*&   ROUTENFILTER (optional, P_KENOW):
+*&     Um die Anzahl der zu prüfenden Ausgänge auf die tatsächlich
+*&     relevanten Entsorgungsfahrten zur KENOW einzugrenzen, wird -
+*&     analog zu Report YEWA_BETRIEBSTAGEBUCH - vorab in
+*&     YWUR_ORDER_WEIGH (per FOR ALL ENTRIES gejoint mit VBAK)
+*&     nach den speziellen KENOW-Entsorgungsaufträgen gefiltert:
+*&       - VBAK-AUART   = S_AUART  (Verkaufsbelegart, z.B. 'ZZIN')
+*&       - SDAUFNR      = S_SDAUFN (SD-Vertrag, z.B. 601000097/601000098)
+*&       - ACTUAL_DATE  = P_DATVON..P_DATBIS (tatsächliches Auftragsdatum)
+*&     Die so gefundenen Paare (ORDERNR, EXT_ID) referenzieren jeweils
+*&     genau eine Eingangs-Wiegung bei KENOW in EWA_WA_WEIGHPROC
+*&     (ORDERNR/WEIGHINGNR, DELIVERYTYPE = 'E') und schränken die
+*&     Eingangsselektion in FORM GET_DATA entsprechend ein, siehe
+*&     FORM GET_KENOW_BELEGE.
+*&
+*&   WICHTIG
+*&     - Z-Tabelle ZWASTE_ABGL_LOG Struktur
+*&       siehe TYPES ty_ergebnis), für Historisierung PERFORM save_log).
+*&     - Mailverteiler/-logik in PERFORM send_mail an die im Haus
+*&       übliche Lösung anpassen (hier: CL_BCS als Beispiel).
+*&     - Berechtigungsprüfung auf EWA_WA_WEIGHPROC/WDPLANT ergänzen,
+*&       falls der Report nicht nur von Ihnen selbst ausgeführt wird.
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+*&
+*& Author     : Student, Christian
+*& date       : 29.09.2026
+*& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
+*&              Sonstiges/others  ( )                  Modulpool   ( )
+*&
+*----------------------------------------------------------------------*
+* Änderungshistorie                                                    *
+* Datum      Benutzer:                  Grund                          *
+* ---------- ----------------- --------------------------------------- *
+* 04.11.2026 Student, C.      Zweiter Abgleich MATCH_FALLBACK fuer     *
+*                             offene Eingänge (Kennzeichen abweichend) *
+* 04.11.2026 Student, C.     Übernacht-Stufe (P_UEBNT/P_UEPCT) und     *
+*                              Rückwärtspuffer für Ausgänge (Monatsgr.)*
+*&---------------------------------------------------------------------*
+*&---------------------------------------------------------------------*
+REPORT YWASTE_ABGLEICH_KAS_KENOW.
+
+TABLES: vbak,
+        ywur_order_weigh.
+
+*----------------------------------------------------------------------*
+* Typen
+*----------------------------------------------------------------------*
+TYPES: BEGIN OF ty_wiege,
+         belegnummer       TYPE char20,     " Wiegeschein-/Belegnummer
+         kennzeichen       TYPE char20,     " Kfz-Kennzeichen (Rohformat)
+         kennz_norm        TYPE char20,     " Kfz-Kennzeichen normalisiert
+         wiege_ts          TYPE timestampl, " Brutto-Wiegedatum + -zeit
+         nettogewicht      TYPE p LENGTH 8 DECIMALS 0,
+         brutto_gewicht    TYPE p LENGTH 8 DECIMALS 0, " BRUTTO_WEIGHT (kg)
+         tara_gewicht      TYPE p LENGTH 8 DECIMALS 0, " TARA_WEIGHT (kg)
+         verkaufsbeleg     TYPE vbeln,
+         entsorgungsanlage TYPE char20,
+         ordernr           TYPE ewa_wa_weighproc-ordernr,
+         pobjnr            TYPE ewa_wa_weighproc-pobjnr,
+         schichtdat        TYPE ewa_wa_weighproc-schdatum,
+         weight_unit       TYPE ewa_wa_weighproc-weight_unit,
+         processtype       TYPE ewa_wa_weighproc-processtype,
+         gm_flag           TYPE ewa_wa_weighproc-gm_flag,
+         yy_bef_bp         TYPE ewa_wa_weighproc-yy_bef_bp,
+         yy_bef_id         TYPE ewa_wa_weighproc-yy_bef_id,
+         markiert          TYPE abap_bool, " intern: bereits verplant?
+       END OF ty_wiege.
+
+* Importansicht (Aufbau analog Excel-Importvorlage KENOW, inkl. der
+* leeren Spalten in Vorlagenreihenfolge).
+TYPES: BEGIN OF ty_import,
+         geschaeftspartner TYPE char10,                            " Konstante 40029944
+         guid1             TYPE char1,
+         debitor           TYPE char1,
+         guid2             TYPE char1,
+         schichtdat        TYPE ewa_wa_weighproc-schdatum,
+         kennzeichen       TYPE char20,
+         avv_code          TYPE char1,
+         nettogewicht      TYPE p LENGTH 8 DECIMALS 0,
+         bruttogewicht     TYPE p LENGTH 8 DECIMALS 0,
+         taragewicht       TYPE p LENGTH 8 DECIMALS 0,
+         probe             TYPE char1,
+         eh                TYPE ewa_wa_weighproc-weight_unit,
+         guid3             TYPE char1,
+         la                TYPE ewa_wa_weighproc-processtype,
+         ent_papier        TYPE ewa_wa_weighproc-gm_flag,
+         verkaufsb         TYPE char1,
+         st                TYPE char1,
+         guid4             TYPE char1,
+         guid5             TYPE char1,
+         reinmth1          TYPE char1,
+         reinmth2          TYPE char1,
+         reinmth3          TYPE char1,
+         reinmth4          TYPE char1,
+         reinmth5          TYPE char1,
+         entsorg_leer      TYPE char1,
+         wn_extern         TYPE char20,                            " externe WN KENOW (aus POBJNR)
+         leer1             TYPE char1,
+         leer2             TYPE char1,
+         befoerderer       TYPE ewa_wa_weighproc-yy_bef_bp,
+         befoerderer_id    TYPE ewa_wa_weighproc-yy_bef_id,
+         entsorgungsanlage TYPE char20,
+         objektnummer      TYPE ewa_wa_weighproc-pobjnr,
+         status            TYPE char20,   " technisch, nicht im Feldkatalog
+         zeile_farbe       TYPE char4,    " technisch, für ALV und Excel
+       END OF ty_import.
+
+TYPES: BEGIN OF ty_ergebnis,
+         kennz_norm         TYPE char20,
+         kennz_ausgang      TYPE char20,
+         kennz_eingang      TYPE char20,
+         beleg_ausgang      TYPE char20,
+         ausgangswerk       TYPE char20,   " SEEHAUSEN_KA / FARGE_KA
+         beleg_eingang      TYPE char20,
+         ts_ausgang         TYPE timestampl,
+         ts_eingang         TYPE timestampl,
+         anzeige_ausgang    TYPE char19,   " TS_AUSGANG lesbar für ALV
+         anzeige_eingang    TYPE char19,   " TS_EINGANG lesbar für ALV
+         transitzeit_min    TYPE p LENGTH 6 DECIMALS 1,
+         netto_ausgang      TYPE p LENGTH 8 DECIMALS 0,
+         netto_eingang      TYPE p LENGTH 8 DECIMALS 0,
+         brutto_eingang     TYPE p LENGTH 8 DECIMALS 0, " BRUTTO_WEIGHT KENOW (kg)
+         tara_eingang       TYPE p LENGTH 8 DECIMALS 0, " TARA_WEIGHT KENOW (kg)
+         diff_kg            TYPE p LENGTH 8 DECIMALS 0,
+         diff_pct           TYPE p LENGTH 6 DECIMALS 2,
+         status             TYPE char20,   " Sicher / Zu prüfen / Vorschlag Kennz. / Vorschlag Gew./Zeit / Ausgang ohne Match / Eingang ohne Match
+         zeile_farbe        TYPE char4,    " für ALV-Zeilenfärbung
+       END OF ty_ergebnis.
+
+*----------------------------------------------------------------------*
+* Typen für die gruppenweise (statt gierige) Zuordnung: je Fahrzeug und
+* Ausgangstag wird die Kombination aus Ausgang<->Eingang gesucht, die
+* insgesamt (über alle Fahrten des Tages) die geringsten Gesamtkosten
+* verursacht - siehe PERFORM MATCH_DATA und PERFORM BACKTRACK.
+*----------------------------------------------------------------------*
+TYPES: ty_idxtab  TYPE STANDARD TABLE OF sy-tabix WITH DEFAULT KEY,
+       ty_booltab TYPE STANDARD TABLE OF abap_bool WITH DEFAULT KEY,
+       ty_cost    TYPE p LENGTH 12 DECIMALS 4.
+
+" Schlüssel einer relevanten KENOW-Entsorgungsfahrt aus
+" YWUR_ORDER_WEIGH, identifiziert die zugehörige Ausgangs-Wiegung
+" in EWA_WA_WEIGHPROC (siehe FORM GET_KENOW_BELEGE). Typen bewusst
+" von EWA_WA_WEIGHPROC abgeleitet, damit FOR ALL ENTRIES in FORM
+" GET_DATA typgleich vergleicht (ORDERNR/EXT_ID aus YWUR_ORDER_WEIGH
+" werden beim Befüllen implizit konvertiert).
+TYPES: BEGIN OF ty_kenow_beleg,
+         ordernr TYPE ewa_wa_weighproc-ordernr,
+         ext_id  TYPE ewa_wa_weighproc-weighingnr,
+         sdaufnr TYPE ywur_order_weigh-sdaufnr,   " nur für Diagnose in FORM GET_DATA
+       END OF ty_kenow_beleg,
+       ty_kenow_belegtab TYPE STANDARD TABLE OF ty_kenow_beleg WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_zuordnung,
+         au_tabix TYPE sy-tabix,
+         ei_tabix TYPE sy-tabix,   " 0 = kein Match
+       END OF ty_zuordnung,
+       ty_zuordtab TYPE STANDARD TABLE OF ty_zuordnung WITH DEFAULT KEY.
+
+CONSTANTS:
+  " Strafkosten dafür, einen Ausgang unverplant zu lassen. Muss größer
+  " sein als die höchstmöglichen Kosten eines echten (auch schlechten)
+  " Treffers, damit der Algorithmus JEDEN plausiblen Treffer einem
+  " "Kein Match" vorzieht, die Bewertung Sicher/Zu prüfen erfolgt
+  " erst danach in PERFORM APPEND_ERGEBNIS.
+  gc_strafe_kein_match  TYPE ty_cost VALUE '2000000.0000',
+  " Sicherheitsnetz: ab wie vielen Fahrten desselben Fahrzeugs am
+  " selben Tag auf die einfache Auswahl zurückgefallen wird,
+  " um eine kombinatorische Explosion im Backtracking zu vermeiden
+  " (10! = ca. 3,6 Mio. mögliche Reihenfolgen - in der Praxis durch
+  " Pruning viel weniger, aber als Obergrenze bewusst konservativ).
+  gc_max_gruppengroesse TYPE i VALUE 10.
+
+* Zentraler Schalter für alle Diagnose-MESSAGE/DIAG-Blöcke in GET_DATA
+* und GET_KENOW_BELEGE - auf abap_true setzen, um sie wieder zu aktivieren.
+CONSTANTS gc_debug TYPE abap_bool VALUE abap_false.
+
+CONSTANTS: gc_gp_kenow     TYPE char10 VALUE '40029944',
+           gc_hve_kenow    TYPE char20 VALUE 'HVE_KVA_KENOW',
+           " Präfix der externen WN (aus POBJNR abgeleitet, siehe BUILD_IMPORT_DATA)
+           gc_wn_praefix   TYPE char5  VALUE 'WN'.
+
+*----------------------------------------------------------------------*
+* Globale Daten
+*----------------------------------------------------------------------*
+DATA: gt_ausgang  TYPE TABLE OF ty_wiege,
+      gt_ausgang_voll TYPE TABLE OF ty_wiege,   " Ausgaenge VOR dem Kennzeichenfilter (fuer MATCH_FALLBACK)
+      gt_eingang  TYPE TABLE OF ty_wiege,
+      gt_ergebnis TYPE TABLE OF ty_ergebnis,
+      gt_import   TYPE TABLE OF ty_import,
+      gt_fieldcat TYPE slis_t_fieldcat_alv.
+
+*----------------------------------------------------------------------*
+* Selektionsbild
+*----------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-001.
+
+PARAMETERS: r_zeitr RADIOBUTTON GROUP zrt USER-COMMAND ucomm,
+            p_datvon TYPE dats,
+            p_datbis TYPE dats.
+
+SELECTION-SCREEN SKIP.
+
+PARAMETERS: r_monat RADIOBUTTON GROUP zrt DEFAULT 'X',
+            p_jahr  TYPE gjahr,
+            p_monat TYPE numc2.
+
+SELECTION-SCREEN END OF BLOCK b1.
+
+*----------------------------------------------------------------------*
+* Routenfilter: nur die speziellen KENOW-Entsorgungsfahrten (siehe
+* YEWA_BETRIEBSTAGEBUCH) statt aller Seehausen-Ausgänge prüfen.
+*----------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b0 WITH FRAME TITLE TEXT-004.
+PARAMETERS: p_kenow  TYPE abap_bool AS CHECKBOX DEFAULT abap_true.  " nur KENOW-Aufträge (s.u.) berücksichtigen
+SELECT-OPTIONS:
+  s_auart  FOR vbak-auart,                                          " Verkaufsbelegart, z.B. ZZIN
+  s_sdaufn FOR ywur_order_weigh-sdaufnr,                            " SD-Vertrag/-Auftrag
+  s_auswrk FOR ywur_order_weigh-wdplant.                            " Ausgangs-Werk(e), z.B. SEEHAUSEN_KA/FARGE_KA
+SELECTION-SCREEN END OF BLOCK b0.
+
+*----------------------------------------------------------------------*
+* Vorbelegung der Selektionsfelder. DEFAULT im PARAMETERS-Statement
+* erlaubt nur Literale oder ein einzelnes Feld.
+*----------------------------------------------------------------------*
+INITIALIZATION.
+*  CALL FUNCTION 'Y_ADMIN_PRESENCE_CHECK'.
+  p_datvon = sy-datum - 7.
+  p_datbis = sy-datum.
+  p_jahr   = sy-datum(4).
+  p_monat  = sy-datum+4(2).
+
+  s_auart-sign   = 'I'.
+  s_auart-option = 'EQ'.
+  s_auart-low    = 'ZZIN'.
+  APPEND s_auart.
+
+  s_sdaufn-sign   = 'I'.
+  s_sdaufn-option = 'EQ'.
+  s_sdaufn-low    = '0601000097'.
+  APPEND s_sdaufn.
+  s_sdaufn-low    = '0601000098'.
+  APPEND s_sdaufn.
+
+  s_auswrk-sign   = 'I'.
+  s_auswrk-option = 'EQ'.
+  s_auswrk-low    = 'SEEHAUSEN_KA'.
+  APPEND s_auswrk.
+  s_auswrk-low    = 'FARGE_KA'.
+  APPEND s_auswrk.
+
+
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE TEXT-002.
+PARAMETERS: p_suchmx TYPE i DEFAULT 240,                " Suchfenster (Min.): wie weit nach dem
+                                                         " Ausgang nach einem Eingang gesucht wird
+            p_tolmin TYPE i DEFAULT 15,                 " Transitzeit Toleranz Min (Min.)
+            p_tolmax TYPE i DEFAULT 90.                 " Transitzeit Toleranz Max (Min.)
+SELECTION-SCREEN SKIP.
+PARAMETERS: p_difmin TYPE p DECIMALS 0 DEFAULT 0,       " Gewichtsabweichung Toleranz Min (kg)
+            p_difmax TYPE p DECIMALS 0 DEFAULT 500,     " Gewichtsabweichung Toleranz Max (kg)
+            p_pctmin TYPE p DECIMALS 1 DEFAULT '0.0',   " Gewichtsabweichung Toleranz Min (%)
+            p_pctmax TYPE p DECIMALS 1 DEFAULT '5.0',   " Gewichtsabweichung Toleranz Max (%)
+            p_fallb  TYPE abap_bool AS CHECKBOX DEFAULT abap_true,  " 2. Durchlauf: offene Eingaenge auch bei abweichendem Kennzeichen zuordnen
+            p_uebnt  TYPE i DEFAULT 4320,                           " Uebernacht-/Standzeit: max. Transitzeit (Min.), 4320 = 72 Std. (Fr -> Mo)
+            p_uepct  TYPE p DECIMALS 1 DEFAULT '2.0'.               " Uebernacht-/Standzeit: max. Gewichtsabweichung (%)
+SELECTION-SCREEN END OF BLOCK b2.
+
+SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE TEXT-003.
+PARAMETERS: p_log    TYPE abap_bool AS CHECKBOX DEFAULT abap_true,  " in Z-Tabelle protokollieren
+            p_send   TYPE abap_bool AS CHECKBOX DEFAULT space,      " Exceptions per Mail
+            p_mail   TYPE ad_smtpadr LOWER CASE.                    " Empfänger (oder Verteiler-Konstante)
+SELECTION-SCREEN END OF BLOCK b3.
+
+SELECTION-SCREEN BEGIN OF BLOCK b4 WITH FRAME TITLE TEXT-005.
+PARAMETERS: r_abgl RADIOBUTTON GROUP zmd DEFAULT 'X',   " Abgleichsliste
+            r_impo RADIOBUTTON GROUP zmd.               " Importansicht
+SELECTION-SCREEN END OF BLOCK b4.
+
+*----------------------------------------------------------------------*
+* Ein-/Ausgabesteuerung Selektionsbild: je nach Radiobutton die
+* jeweils andere Gruppe ausgrauen, damit keine widersprüchliche
+* Eingabe (Zeitraum UND Monat gleichzeitig) möglich ist.
+*----------------------------------------------------------------------*
+AT SELECTION-SCREEN OUTPUT.
+  IF r_zeitr = abap_true.
+    LOOP AT SCREEN.
+      IF screen-name = 'P_JAHR' OR screen-name = 'P_MONAT'.
+        screen-input = 0.
+        MODIFY SCREEN.
+      ENDIF.
+    ENDLOOP.
+  ELSE.
+    LOOP AT SCREEN.
+      IF screen-name = 'P_DATVON' OR screen-name = 'P_DATBIS'.
+        screen-input = 0.
+        MODIFY SCREEN.
+      ENDIF.
+    ENDLOOP.
+  ENDIF.
+
+*----------------------------------------------------------------------*
+* Bei Monatsauswahl P_DATVON/P_DATBIS aus Jahr/Monat ableiten, damit
+* der Rest des Reports unverändert mit einem Zeitraum arbeiten kann.
+*----------------------------------------------------------------------*
+AT SELECTION-SCREEN.
+  IF r_monat = abap_true.
+    DATA(lv_first) = |{ p_jahr }{ p_monat }01|.
+    p_datvon = lv_first.
+    CALL FUNCTION 'LAST_DAY_OF_MONTHS'
+      EXPORTING
+        day_in            = p_datvon
+      IMPORTING
+        last_day_of_month = p_datbis
+      EXCEPTIONS
+        day_in_no_date    = 1
+        OTHERS            = 2.
+  ENDIF.
+
+*----------------------------------------------------------------------*
+* Hauptablauf
+*----------------------------------------------------------------------*
+START-OF-SELECTION.
+  PERFORM get_data.
+  PERFORM match_data.
+  IF r_impo = abap_true.
+    PERFORM build_import_data.
+  ENDIF.
+
+  IF sy-batch = abap_true.
+    " Hintergrundlauf (SM36/SM37): kein interaktives ALV, nur Log + Mail
+    IF p_log = abap_true.
+      PERFORM save_log.
+    ENDIF.
+    IF p_send = abap_true.
+      PERFORM send_mail.
+    ENDIF.
+  ELSE.
+    " Dialoglauf: ALV anzeigen, optional zusätzlich loggen/mailen
+    IF r_impo = abap_true.
+      PERFORM display_import.
+    ELSE.
+      PERFORM display_result.
+    ENDIF.
+    IF p_log = abap_true.
+      PERFORM save_log.
+    ENDIF.
+    IF p_send = abap_true.
+      PERFORM send_mail.
+    ENDIF.
+  ENDIF.
+
+*&---------------------------------------------------------------------*
+*&      Form  GET_DATA
+*&---------------------------------------------------------------------*
+*  Liest beide Belegmengen direkt aus EWA_WA_WEIGHPROC. Für den
+*  Eingang wird das Leseintervall bewusst um GC_PUFFER_TAGE Tag(e)
+*  über P_DATBIS hinaus erweitert: sonst würden Ausgänge vom letzten
+*  Tag des gewählten Zeitraums (z.B. Monatsende) ihren Eingang nicht
+*  finden, weil dieser erst kurz nach Mitternacht des Folgetags
+*  gewogen wird. Die beobachtete maximale Transitzeit lag bei ca.
+*  3,5 Std., ein Kalendertag Puffer ist also ausreichend Abstand.
+*  Randfall: ein Eingang kurz nach P_DATVON, dessen Ausgang noch vor
+*  P_DATVON liegt, wird in diesem Lauf als "Kein Match" geführt und
+*  taucht im jeweiligen Vormonatslauf nicht mehr auf - bei monatlicher
+*  Ausführung und ca. 30-40 Min. Transitzeit ein vernachlässigbar
+*  seltener Grenzfall, der bei Bedarf über einen zusätzlichen
+*  Rückwärts-Puffer auf P_DATVON abgefangen werden könnte.
+*----------------------------------------------------------------------*
+FORM get_data.
+
+  " Der Datumsvergleich läuft auf Tagesbasis (GROSS_WDATE ist DATS);
+  " ein zusätzlicher Kalendertag als Puffer deckt die maximal
+  " beobachtete Transitzeit von ca. 3,5 Std. sicher ab, auch wenn ein
+  " Ausgang erst spätabends am letzten Tag des Zeitraums gewogen wird.
+  CONSTANTS: gc_puffer_tage TYPE i VALUE 1.
+  DATA: lv_eingang_bis TYPE dats.
+  lv_eingang_bis = p_datbis + gc_puffer_tage.
+  DATA: lt_kenow_belege TYPE ty_kenow_belegtab.
+
+  " --- Optional: Routenfilter auf die speziellen KENOW-Entsorgungs-
+  " aufträge einschränken (S_AUART/S_SDAUFN/Zeitraum), siehe
+  " FORM GET_KENOW_BELEGE. Ist P_KENOW nicht gesetzt, bleibt
+  " LT_KENOW_BELEGE leer und die Eingangsselektion läuft unverändert
+  " über alle KENOW-Eingänge im Zeitraum.
+  IF p_kenow = abap_true.
+    PERFORM get_kenow_belege CHANGING lt_kenow_belege.
+    " Diagnose: zeigt, ob der leere Bereich bereits vor dem Abgleich
+    " (YWUR_ORDER_WEIGH/VBAK) oder erst danach (EWA_WA_WEIGHPROC) liegt.
+    IF gc_debug = abap_true.
+      MESSAGE |KENOW-Filter: { lines( lt_kenow_belege ) } Auftrags-Wiegung(en) für S_AUART/S_SDAUFN im Zeitraum { p_datvon DATE = USER } - { p_datbis DATE = USER } gefunden.| TYPE 'I'.
+
+      " Diagnose: Aufschlüsselung nach SD-Vertrag (Seehausen 601000097
+      " vs. Farge 601000098) - klärt, ob Farge-Aufträge schon vor dem
+      " EWA_WA_WEIGHPROC-Join fehlen (YWUR_ORDER_WEIGH/VBAK-Filter zu
+      " eng) oder erst danach (Kennzeichen-Filter unten).
+      DATA(lt_diag_sdauf) = lt_kenow_belege.
+      SORT lt_diag_sdauf BY sdaufnr.
+      DATA(lv_sdauf_text) = |KENOW-Filter je SD-Vertrag: |.
+      LOOP AT lt_diag_sdauf ASSIGNING FIELD-SYMBOL(<sda>).
+        AT NEW sdaufnr.
+          DATA(lv_sdauf_count) = 0.
+        ENDAT.
+        lv_sdauf_count = lv_sdauf_count + 1.
+        AT END OF sdaufnr.
+          lv_sdauf_text = |{ lv_sdauf_text } [{ <sda>-sdaufnr }: { lv_sdauf_count }]|.
+        ENDAT.
+      ENDLOOP.
+      MESSAGE lv_sdauf_text TYPE 'I'.
+
+      " Diagnose: rohe (nicht normalisierte) Kfz-Kennzeichen der
+      " EWA_WA_WEIGHPROC-Eingänge zu allen Farge-Aufträgen (SDAUFNR
+      " 601000098) - zeigt, ob die Ausgangs-/Eingangs-Kennzeichen
+      " tatsächlich unterschiedlich geschrieben sind.
+      DATA(lt_diag_farge_belege) = VALUE ty_kenow_belegtab(
+        FOR beleg IN lt_kenow_belege WHERE ( sdaufnr = '601000098' ) ( beleg ) ).
+      IF lt_diag_farge_belege IS NOT INITIAL.
+        SELECT ordernr, weighingnr, license_num
+          FROM ewa_wa_weighproc
+          FOR ALL ENTRIES IN @lt_diag_farge_belege
+          WHERE ordernr    = @lt_diag_farge_belege-ordernr
+            AND weighingnr = @lt_diag_farge_belege-ext_id
+            AND wdplant    = 'KENOW_KVA'
+            AND processtype = 'E'
+          INTO TABLE @DATA(lt_diag_farge_ei).
+        DATA(lv_farge_ei_text) = |FARGE-Aufträge ({ lines( lt_diag_farge_belege ) }), davon { lines( lt_diag_farge_ei ) } mit Eingang gefunden: |.
+        LOOP AT lt_diag_farge_ei ASSIGNING FIELD-SYMBOL(<dfe>).
+          lv_farge_ei_text = |{ lv_farge_ei_text } [{ <dfe>-ordernr }/{ <dfe>-license_num }]|.
+        ENDLOOP.
+        MESSAGE lv_farge_ei_text TYPE 'I'.
+      ENDIF.
+    ENDIF.
+
+    " Diagnose (widerlegt): Ausgang und Eingang teilen sich NICHT die
+    " gleiche ORDERNR (0 Treffer im Test) - Zuordnung bleibt daher bei
+    " der Kennzeichen/Zeitfenster-Heuristik in FORM MATCH_DATA.
+*   IF sy-batch = abap_false.
+*     SELECT wdplant
+*       FROM ewa_wa_weighproc
+*       FOR ALL ENTRIES IN @lt_kenow_belege
+*       WHERE ordernr     = @lt_kenow_belege-ordernr
+*         AND processtype = 'A'
+*       INTO TABLE @DATA(lt_diag_auswrk).
+*     SORT lt_diag_auswrk BY wdplant.
+*     DELETE ADJACENT DUPLICATES FROM lt_diag_auswrk COMPARING wdplant.
+*     DATA(lv_diag_text) = |{ lines( lt_diag_auswrk ) } unterschiedliche(s) Werk(e) über ORDERNR gefunden: |.
+*     LOOP AT lt_diag_auswrk ASSIGNING FIELD-SYMBOL(<diag>).
+*       lv_diag_text = |{ lv_diag_text } [{ <diag>-wdplant }]|.
+*     ENDLOOP.
+*     MESSAGE lv_diag_text TYPE 'I'.
+*   ENDIF.
+  ENDIF.
+
+  " Diagnose: zeigt den tatsächlich aktiven Inhalt von S_AUSWRK, um
+  " ein unvollständig befülltes Selektionsbild von einem Code-Fehler
+  " unterscheiden zu können.
+  IF gc_debug = abap_true.
+    DATA(lv_auswrk_text) = |S_AUSWRK aktiv: |.
+    LOOP AT s_auswrk ASSIGNING FIELD-SYMBOL(<swrk>).
+      lv_auswrk_text = |{ lv_auswrk_text } [{ <swrk>-sign }/{ <swrk>-option }/{ <swrk>-low }/{ <swrk>-high }]|.
+    ENDLOOP.
+    MESSAGE lv_auswrk_text TYPE 'I'.
+
+    " Diagnose: findet FARGE_KA im Zeitraum überhaupt unabhängig von
+    " PROCESSTYPE/STORNO - klärt, ob 'A' die falsche Annahme ist.
+    SELECT processtype, storno, COUNT(*) AS anzahl
+      FROM ewa_wa_weighproc
+      WHERE gross_wdate BETWEEN @p_datvon AND @p_datbis
+        AND wdplant = 'FARGE_KA'
+      GROUP BY processtype, storno
+      INTO TABLE @DATA(lt_diag_farge).
+    DATA(lv_farge_text) = |FARGE_KA im Zeitraum: |.
+    LOOP AT lt_diag_farge ASSIGNING FIELD-SYMBOL(<df>).
+      lv_farge_text = |{ lv_farge_text } [PROCESSTYPE={ <df>-processtype } STORNO={ <df>-storno } n={ <df>-anzahl }]|.
+    ENDLOOP.
+    IF lt_diag_farge IS INITIAL.
+      lv_farge_text = |{ lv_farge_text } keine Zeilen gefunden|.
+    ENDIF.
+    MESSAGE lv_farge_text TYPE 'I'.
+  ENDIF.
+
+  " --- Ausgang: Trockensubstanz-Ausfahrten Seehausen + Farge (immer
+  " die komplette Menge im Zeitraum - dient als Matching-Pool, siehe
+  " FORM MATCH_DATA. Der Routenfilter wirkt nur auf den Eingang,
+  " siehe unten). WDPLANT IN S_AUSWRK, da nach KENOW sowohl aus
+  " Seehausen (SD-Vertrag 601000097) als auch aus Farge (601000098)
+  " geliefert wird. Laut Originalabzug (Eingänge_Ausgänge.xlsx) sind
+  " GROSS_WEIGHT, TARE_WEIGHT und NET_WEIGHT in diesem System
+  " durchgängig 0 - befüllt sind stattdessen die kundeneigenen Felder
+  " BRUTTO_WEIGHT/TARA_WEIGHT/NETTO_WEIGHT (jeweils in KG,
+  " NETTO_WEIGHT = BRUTTO_WEIGHT - TARA_WEIGHT).
+  " Rueckwaertspuffer (nur bei Routenfilter, Eingang-getriebene Ausgabe): ein
+  " Eingang am Monatsanfang kann zu einem Ausgang der letzten Arbeitstage
+  " VOR P_DATVON gehoeren (Uebernachtfahrt, Wochenende). Ohne Routenfilter
+  " waeren das sonst lauter "Ausgang ohne Match"-Zeilen des Vormonats.
+  CONSTANTS: gc_rueck_tage TYPE i VALUE 3.
+  DATA: lv_au_von TYPE dats.
+  lv_au_von = p_datvon.
+  IF p_kenow = abap_true.
+    lv_au_von = p_datvon - gc_rueck_tage.
+  ENDIF.
+
+  SELECT weighingnr AS belegnummer,
+         objnr      AS objnr,
+         license_num AS kennzeichen,
+         gross_wdate AS wiegedatum,
+         gross_wtime AS wiegezeit,
+         netto_weight AS nettogewicht,
+         brutto_weight AS brutto_gewicht,
+         tara_weight AS tara_gewicht,
+         wdplant     AS wdplant,
+         ordernr     AS ordernr,
+         pobjnr      AS pobjnr,
+         schdatum    AS schichtdat,
+         weight_unit AS weight_unit,
+         processtype AS processtype,
+         gm_flag     AS gm_flag,
+         yy_bef_bp   AS yy_bef_bp,
+         yy_bef_id   AS yy_bef_id
+    FROM ewa_wa_weighproc
+    WHERE gross_wdate BETWEEN @lv_au_von AND @p_datbis
+      AND wdplant     IN @s_auswrk
+      AND processtype = 'A'
+      AND ( storno IS NULL OR storno <> 'X' )
+    INTO TABLE @DATA(lt_ausgang_raw).
+
+  LOOP AT lt_ausgang_raw ASSIGNING FIELD-SYMBOL(<a>).
+    APPEND INITIAL LINE TO gt_ausgang ASSIGNING FIELD-SYMBOL(<au>).
+    <au>-belegnummer  = <a>-belegnummer.
+    <au>-kennzeichen  = <a>-kennzeichen.
+    <au>-nettogewicht = <a>-nettogewicht.
+    <au>-brutto_gewicht = <a>-brutto_gewicht.
+    <au>-tara_gewicht   = <a>-tara_gewicht.
+    <au>-entsorgungsanlage = <a>-wdplant.
+    <au>-ordernr     = <a>-ordernr.
+    <au>-pobjnr      = <a>-pobjnr.
+    <au>-schichtdat  = <a>-schichtdat.
+    <au>-weight_unit = <a>-weight_unit.
+    <au>-processtype = <a>-processtype.
+    <au>-gm_flag     = <a>-gm_flag.
+    <au>-yy_bef_bp   = <a>-yy_bef_bp.
+    <au>-yy_bef_id   = <a>-yy_bef_id.
+    CONVERT DATE <a>-wiegedatum TIME <a>-wiegezeit
+      INTO TIME STAMP <au>-wiege_ts TIME ZONE sy-zonlo.
+    PERFORM normalize_kennzeichen USING <au>-kennzeichen
+                                CHANGING <au>-kennz_norm.
+  ENDLOOP.
+
+  " --- Eingang: Entsorgung bei KENOW (mit Zeitpuffer über P_DATBIS).
+  " ORDERNR/EXT_ID aus YWUR_ORDER_WEIGH referenzieren genau die
+  " Eingangs-Wiegung bei KENOW (DELIVERYTYPE = 'E'), nicht den
+  " Ausgang - der Routenfilter schränkt daher hier ein.
+  IF p_kenow = abap_true.
+    IF lt_kenow_belege IS INITIAL.
+      RETURN.
+    ENDIF.
+    SELECT weighingnr AS belegnummer,
+           objnr      AS objnr,
+           license_num AS kennzeichen,
+           gross_wdate AS wiegedatum,
+           gross_wtime AS wiegezeit,
+           netto_weight AS nettogewicht,
+           brutto_weight AS brutto_gewicht,
+           tara_weight AS tara_gewicht,
+           wdplant     AS wdplant,
+           ordernr     AS ordernr,
+           pobjnr      AS pobjnr,
+           schdatum    AS schichtdat,
+           weight_unit AS weight_unit,
+           processtype AS processtype,
+           gm_flag     AS gm_flag,
+           yy_bef_bp   AS yy_bef_bp,
+           yy_bef_id   AS yy_bef_id
+      FROM ewa_wa_weighproc
+      FOR ALL ENTRIES IN @lt_kenow_belege
+      WHERE wdplant     = 'KENOW_KVA'
+        AND processtype = 'E'
+        AND ( storno IS NULL OR storno <> 'X' )
+        AND ordernr     = @lt_kenow_belege-ordernr
+        AND weighingnr  = @lt_kenow_belege-ext_id
+      INTO TABLE @DATA(lt_eingang_raw).
+    IF gc_debug = abap_true.
+      MESSAGE |KENOW-Filter: davon { lines( lt_eingang_raw ) } Eingangs-Wiegung(en) in EWA_WA_WEIGHPROC gefunden.| TYPE 'I'.
+    ENDIF.
+  ELSE.
+    SELECT weighingnr AS belegnummer,
+           objnr      AS objnr,
+           license_num AS kennzeichen,
+           gross_wdate AS wiegedatum,
+           gross_wtime AS wiegezeit,
+           netto_weight AS nettogewicht,
+           brutto_weight AS brutto_gewicht,
+           tara_weight AS tara_gewicht,
+           wdplant     AS wdplant,
+           ordernr     AS ordernr,
+           pobjnr      AS pobjnr,
+           schdatum    AS schichtdat,
+           weight_unit AS weight_unit,
+           processtype AS processtype,
+           gm_flag     AS gm_flag,
+           yy_bef_bp   AS yy_bef_bp,
+           yy_bef_id   AS yy_bef_id
+      FROM ewa_wa_weighproc
+      WHERE gross_wdate BETWEEN @p_datvon AND @lv_eingang_bis
+        AND wdplant     = 'KENOW_KVA'
+        AND processtype = 'E'
+        AND ( storno IS NULL OR storno <> 'X' )
+      INTO TABLE @lt_eingang_raw.
+  ENDIF.
+
+  LOOP AT lt_eingang_raw ASSIGNING FIELD-SYMBOL(<e>).
+    APPEND INITIAL LINE TO gt_eingang ASSIGNING FIELD-SYMBOL(<ei>).
+    <ei>-belegnummer  = <e>-belegnummer.
+    <ei>-kennzeichen  = <e>-kennzeichen.
+    <ei>-nettogewicht = <e>-nettogewicht.
+    <ei>-brutto_gewicht = <e>-brutto_gewicht.
+    <ei>-tara_gewicht   = <e>-tara_gewicht.
+    <ei>-entsorgungsanlage = <e>-wdplant.
+    <ei>-ordernr     = <e>-ordernr.
+    <ei>-pobjnr      = <e>-pobjnr.
+    <ei>-schichtdat  = <e>-schichtdat.
+    <ei>-weight_unit = <e>-weight_unit.
+    <ei>-processtype = <e>-processtype.
+    <ei>-gm_flag     = <e>-gm_flag.
+    <ei>-yy_bef_bp   = <e>-yy_bef_bp.
+    <ei>-yy_bef_id   = <e>-yy_bef_id.
+    CONVERT DATE <e>-wiegedatum TIME <e>-wiegezeit
+      INTO TIME STAMP <ei>-wiege_ts TIME ZONE sy-zonlo.
+    PERFORM normalize_kennzeichen USING <ei>-kennzeichen
+                                CHANGING <ei>-kennz_norm.
+  ENDLOOP.
+
+  " Diagnose: vergleicht die normalisierten Kennzeichen der FARGE-
+  " Ausgänge mit denen in den 68 KENOW-Eingängen (J = auch im
+  " Eingang vorhanden, N = nicht gefunden) - zeigt, ob der
+  " Kennzeichen-Filter die Farge-Fahrzeuge zu Recht oder zu Unrecht
+  " entfernt.
+  IF gc_debug = abap_true AND p_kenow = abap_true.
+    DATA(lt_farge_plates) = VALUE string_table(
+      FOR au IN gt_ausgang WHERE ( entsorgungsanlage = 'FARGE_KA' ) ( CONV string( au-kennz_norm ) ) ).
+    SORT lt_farge_plates.
+    DELETE ADJACENT DUPLICATES FROM lt_farge_plates.
+    DATA(lt_eingang_plates) = VALUE string_table(
+      FOR ei IN gt_eingang ( CONV string( ei-kennz_norm ) ) ).
+    SORT lt_eingang_plates.
+    DELETE ADJACENT DUPLICATES FROM lt_eingang_plates.
+    DATA(lv_cmp_text) = |FARGE-Kennz. ({ lines( lt_farge_plates ) }): |.
+    LOOP AT lt_farge_plates INTO DATA(lv_fp).
+      READ TABLE lt_eingang_plates TRANSPORTING NO FIELDS WITH KEY table_line = lv_fp.
+      DATA(lv_in_eingang) = COND char1( WHEN sy-subrc = 0 THEN 'J' ELSE 'N' ).
+      lv_cmp_text = |{ lv_cmp_text } { lv_fp }={ lv_in_eingang }|.
+    ENDLOOP.
+    MESSAGE lv_cmp_text TYPE 'I'.
+
+    " Diagnose: sucht die 6 FARGE-Kennzeichen unabhängig von
+    " LT_KENOW_BELEGE direkt in ALLEN KENOW_KVA-Eingängen des
+    " Zeitraums und liest dazu die tatsächliche SDAUFNR aus
+    " YWUR_ORDER_WEIGH - zeigt den echten SD-Vertrag dieser Fahrten,
+    " falls der als 601000098 angenommene Vertrag nicht (mehr) stimmt.
+    SELECT weighingnr, ordernr, license_num
+      FROM ewa_wa_weighproc
+      WHERE gross_wdate BETWEEN @p_datvon AND @lv_eingang_bis
+        AND wdplant     = 'KENOW_KVA'
+        AND processtype = 'E'
+        AND ( storno IS NULL OR storno <> 'X' )
+      INTO TABLE @DATA(lt_diag_alle_ei).
+    TYPES: BEGIN OF ty_diag_owkey,
+             ordernr TYPE ywur_order_weigh-ordernr,
+             ext_id  TYPE ywur_order_weigh-ext_id,
+           END OF ty_diag_owkey.
+    DATA: lt_diag_farge_treffer TYPE STANDARD TABLE OF ty_diag_owkey WITH DEFAULT KEY,
+          lv_diag_norm          TYPE char20.
+    LOOP AT lt_diag_alle_ei ASSIGNING FIELD-SYMBOL(<dae>).
+      lv_diag_norm = <dae>-license_num.
+      PERFORM normalize_kennzeichen USING lv_diag_norm CHANGING lv_diag_norm.
+      READ TABLE lt_farge_plates TRANSPORTING NO FIELDS WITH KEY table_line = CONV string( lv_diag_norm ).
+      CHECK sy-subrc = 0.
+      APPEND VALUE #( ordernr = <dae>-ordernr ext_id = <dae>-weighingnr ) TO lt_diag_farge_treffer.
+    ENDLOOP.
+    DATA(lv_diag_real_text) = |Reale SDAUFNR der { lines( lt_diag_farge_treffer ) } FARGE-Eingänge im Zeitraum: |.
+    IF lt_diag_farge_treffer IS NOT INITIAL.
+      SELECT ordernr, ext_id, sdaufnr, actual_date
+        FROM ywur_order_weigh
+        FOR ALL ENTRIES IN @lt_diag_farge_treffer
+        WHERE ordernr = @lt_diag_farge_treffer-ordernr
+          AND ext_id  = @lt_diag_farge_treffer-ext_id
+        INTO TABLE @DATA(lt_diag_real_sdauf).
+      LOOP AT lt_diag_real_sdauf ASSIGNING FIELD-SYMBOL(<drs>).
+        lv_diag_real_text = |{ lv_diag_real_text } [ORDERNR={ <drs>-ordernr } SDAUFNR={ <drs>-sdaufnr } ACTUAL_DATE={ <drs>-actual_date }]|.
+      ENDLOOP.
+      IF lt_diag_real_sdauf IS INITIAL.
+        lv_diag_real_text = |{ lv_diag_real_text } keine YWUR_ORDER_WEIGH-Zeile zu ORDERNR/EXT_ID gefunden|.
+      ENDIF.
+    ELSE.
+      lv_diag_real_text = |{ lv_diag_real_text } keine Eingänge mit diesen Kennzeichen im Zeitraum gefunden|.
+    ENDIF.
+    MESSAGE lv_diag_real_text TYPE 'I'.
+  ENDIF.
+
+  " Eingänge, die nur wegen des Zeitpuffers gelesen wurden (Datum >
+  " P_DATBIS), dürfen zwar als Match-Partner dienen, sollen aber in
+  " der Liste "Offene Eingänge" nicht als eigenständige Zeile aus dem
+  " gewählten Zeitraum erscheinen - das wird beim Aufbau dieser Liste
+  " (nicht Teil dieses Gerüsts) über GROSS_WDATE <= P_DATBIS gefiltert.
+
+  " Bei aktivem Routenfilter (P_KENOW) sonst weiterhin ALLE Seehausen-
+  " Ausgänge des Zeitraums gegen nur noch 68 (o.ä.) KENOW-Eingänge
+  " prüfen und für jeden fremden Ausgang "Ausgang ohne Match" melden -
+  " das erzeugt genau das Rauschen, das der Routenfilter eigentlich
+  " vermeiden sollte. Daher hier zusätzlich auf die Kennzeichen
+  " einschränken, die überhaupt unter den gefundenen KENOW-Eingängen
+  " vorkommen; Fahrzeuge, die im Zeitraum nie einen KENOW-Auftrag der
+  " gewählten SD-Verträge hatten, entfallen dadurch komplett.
+  " Kopie der Ausgaenge VOR dem Kennzeichenfilter: MATCH_FALLBACK sucht fuer
+  " offene Eingaenge auch Ausgaenge mit abweichend erfasstem Kennzeichen.
+  gt_ausgang_voll = gt_ausgang.
+
+  IF p_kenow = abap_true.
+    DATA: lt_relevante_kennz TYPE SORTED TABLE OF char20 WITH UNIQUE KEY table_line.
+    LOOP AT gt_eingang ASSIGNING FIELD-SYMBOL(<ei_kennz>).
+      INSERT <ei_kennz>-kennz_norm INTO TABLE lt_relevante_kennz.
+    ENDLOOP.
+    LOOP AT gt_ausgang ASSIGNING FIELD-SYMBOL(<au_chk>).
+      READ TABLE lt_relevante_kennz TRANSPORTING NO FIELDS
+           WITH KEY table_line = <au_chk>-kennz_norm BINARY SEARCH.
+      IF sy-subrc <> 0.
+        DELETE gt_ausgang.
+      ENDIF.
+    ENDLOOP.
+    IF gc_debug = abap_true.
+      MESSAGE |KENOW-Filter: nach Kennzeichen-Filter verbleiben { lines( gt_ausgang ) } Ausgänge, davon { REDUCE i( INIT n = 0 FOR wa IN gt_ausgang WHERE ( entsorgungsanlage = 'FARGE_KA' ) NEXT n = n + 1 ) } aus FARGE_KA.| TYPE 'I'.
+
+      " Diagnose: prüft je verbleibendem FARGE_KA-Ausgang direkt gegen
+      " alle Eingänge desselben Kennzeichens, ob BERECHNE_KOSTEN eine
+      " zulässige Zuordnung sieht (Zeitfenster P_SUCHMX) - klärt, ob
+      " Farge-Fahrten am Zeitfenster oder erst an der gruppenweisen
+      " Kostenoptimierung (MATCH_DATA/BACKTRACK) scheitern.
+      " Hinweis: bewusst als Zeilen in GT_ERGEBNIS statt WRITE/MESSAGE -
+      " WRITE landet ggf. auf einer separaten Listenebene, die von der
+      " abschließenden ALV-Anzeige überdeckt wird und nie sichtbar wird;
+      " viele MESSAGE-Popups in Folge können zudem Feldsymbole auf
+      " gt_eingang invalidieren (GETWA_NOT_ASSIGNED-Absturz beobachtet).
+      DATA: lv_diag_au_tag    TYPE dats,
+            lv_diag_au_zeit   TYPE tims,
+            lv_diag_feasible  TYPE abap_bool,
+            lv_diag_kosten    TYPE ty_cost,
+            lv_diag_secs      TYPE p LENGTH 8 DECIMALS 0.
+      LOOP AT gt_ausgang ASSIGNING FIELD-SYMBOL(<au_diag>) WHERE entsorgungsanlage = 'FARGE_KA'.
+        DATA(lv_au_diag_idx) = sy-tabix.
+        CONVERT TIME STAMP <au_diag>-wiege_ts TIME ZONE sy-zonlo
+          INTO DATE lv_diag_au_tag TIME lv_diag_au_zeit.
+        LOOP AT gt_eingang ASSIGNING FIELD-SYMBOL(<ei_diag>) WHERE kennz_norm = <au_diag>-kennz_norm.
+          DATA(lv_ei_diag_idx) = sy-tabix.
+          PERFORM berechne_kosten USING lv_au_diag_idx lv_ei_diag_idx
+                                CHANGING lv_diag_feasible lv_diag_kosten.
+          lv_diag_secs = cl_abap_tstmp=>subtract( tstmp1 = <ei_diag>-wiege_ts tstmp2 = <au_diag>-wiege_ts ).
+          DATA(lv_diag_min) = lv_diag_secs / 60.
+          APPEND INITIAL LINE TO gt_ergebnis ASSIGNING FIELD-SYMBOL(<diag>).
+          <diag>-kennz_norm      = <au_diag>-kennz_norm.
+          <diag>-beleg_ausgang   = <au_diag>-belegnummer.
+          <diag>-ausgangswerk    = 'FARGE_KA'.
+          <diag>-beleg_eingang   = <ei_diag>-belegnummer.
+          <diag>-ts_ausgang      = <au_diag>-wiege_ts.
+          <diag>-ts_eingang      = <ei_diag>-wiege_ts.
+          <diag>-transitzeit_min = lv_diag_min.
+          <diag>-netto_ausgang   = <au_diag>-nettogewicht.
+          <diag>-netto_eingang   = <ei_diag>-nettogewicht.
+          IF lv_diag_feasible = abap_true.
+            <diag>-status = 'DIAG: feasible'.
+          ELSE.
+            <diag>-status = 'DIAG: infeasible'.
+          ENDIF.
+          <diag>-zeile_farbe = 'C300'.
+          PERFORM ts_to_string USING <diag>-ts_ausgang CHANGING <diag>-anzeige_ausgang.
+          PERFORM ts_to_string USING <diag>-ts_eingang CHANGING <diag>-anzeige_eingang.
+        ENDLOOP.
+      ENDLOOP.
+    ENDIF.
+  ENDIF.
+
+  SORT gt_ausgang BY wiege_ts.
+  SORT gt_eingang BY kennz_norm wiege_ts.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  GET_KENOW_BELEGE
+*&---------------------------------------------------------------------*
+*  Ermittelt die speziellen Entsorgungsfahrten zur KENOW-Anlage: Anker
+*  ist GROSS_WDATE der Eingangs-Wiegung in EWA_WA_WEIGHPROC (WDPLANT
+*  'KENOW_KVA', PROCESSTYPE 'E'), NICHT ACTUAL_DATE in YWUR_ORDER_WEIGH
+*  - dieses Feld ist dort bei vielen Aufträgen nicht gepflegt (0) und
+*  hätte sonst reihenweise gültige Fahrten (v.a. Farge) ausgeblendet.
+*  Zu den so gefundenen ORDERNR/WEIGHINGNR wird per FOR ALL ENTRIES in
+*  YWUR_ORDER_WEIGH die SDAUFNR gelesen (S_SDAUFN, z.B. 601000097/
+*  601000098) und gegen VBAK auf die Belegart S_AUART (z.B. 'ZZIN')
+*  geprüft. Das Ergebnis (ORDERNR/EXT_ID) identifiziert je Fahrt genau
+*  die Eingangs-Wiegung, mit der FORM GET_DATA die Eingangsselektion
+*  einschränkt.
+*----------------------------------------------------------------------*
+FORM get_kenow_belege CHANGING ct_kenow_belege TYPE ty_kenow_belegtab.
+
+  CONSTANTS: gc_puffer_tage TYPE i VALUE 1.
+
+  TYPES: BEGIN OF ty_vbak_key,
+           vbeln TYPE vbak-vbeln,
+         END OF ty_vbak_key,
+         BEGIN OF ty_ei_anker,
+           ordernr    TYPE ywur_order_weigh-ordernr,
+           weighingnr TYPE ywur_order_weigh-ext_id,
+         END OF ty_ei_anker.
+
+  DATA: lt_vbak_keys TYPE STANDARD TABLE OF ty_vbak_key WITH DEFAULT KEY,
+        lt_ei_anker  TYPE STANDARD TABLE OF ty_ei_anker WITH DEFAULT KEY.
+
+  CLEAR ct_kenow_belege.
+
+  " 1) Anker: Eingangs-Wiegungen bei KENOW im Wiegezeitraum (GROSS_
+  " WDATE), derselbe Puffer wie in FORM GET_DATA, damit spät am letzten
+  " Tag gewogene Fahrten nicht verloren gehen. Ziel LT_EI_ANKER ist
+  " bewusst auf YWUR_ORDER_WEIGH-Typen (ORDERNR/EXT_ID) getypt, damit
+  " FOR ALL ENTRIES unten typgleich vergleicht.
+  SELECT ordernr, weighingnr
+    FROM ewa_wa_weighproc
+    WHERE gross_wdate BETWEEN @p_datvon AND @( p_datbis + gc_puffer_tage )
+      AND wdplant     = 'KENOW_KVA'
+      AND processtype = 'E'
+      AND ( storno IS NULL OR storno <> 'X' )
+    INTO TABLE @lt_ei_anker.
+
+  IF lt_ei_anker IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  " 2) Zu diesen Eingängen die SDAUFNR aus YWUR_ORDER_WEIGH lesen
+  " (ohne Datumsfilter - ACTUAL_DATE ist dort unzuverlässig) und auf
+  " S_SDAUFN einschränken.
+  SELECT ordernr, ext_id, sdaufnr
+    FROM ywur_order_weigh
+    FOR ALL ENTRIES IN @lt_ei_anker
+    WHERE ordernr    = @lt_ei_anker-ordernr
+      AND ext_id     = @lt_ei_anker-weighingnr
+      AND sdaufnr    IN @s_sdaufn
+      AND ext_id     <> @space
+    INTO TABLE @DATA(lt_order_weigh_raw).
+
+  IF lt_order_weigh_raw IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  " 3) Auf die gewünschte Verkaufsbelegart eingrenzen (S_AUART, z.B.
+  " 'ZZIN'). SDAUFNR referenziert VBAK-VBELN.
+  LOOP AT lt_order_weigh_raw ASSIGNING FIELD-SYMBOL(<ow>).
+    APPEND VALUE #( vbeln = <ow>-sdaufnr ) TO lt_vbak_keys.
+  ENDLOOP.
+  SORT lt_vbak_keys BY vbeln.
+  DELETE ADJACENT DUPLICATES FROM lt_vbak_keys COMPARING vbeln.
+
+  SELECT vbeln
+    FROM vbak
+    FOR ALL ENTRIES IN @lt_vbak_keys
+    WHERE vbeln = @lt_vbak_keys-vbeln
+      AND auart IN @s_auart
+    INTO TABLE @DATA(lt_vbak_treffer).
+
+  LOOP AT lt_order_weigh_raw ASSIGNING <ow>.
+    READ TABLE lt_vbak_treffer TRANSPORTING NO FIELDS
+         WITH KEY vbeln = <ow>-sdaufnr.
+    CHECK sy-subrc = 0.
+    APPEND VALUE #( ordernr = <ow>-ordernr ext_id = <ow>-ext_id sdaufnr = <ow>-sdaufnr ) TO ct_kenow_belege.
+  ENDLOOP.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  NORMALIZE_KENNZEICHEN
+*&---------------------------------------------------------------------*
+*  Entfernt Leerzeichen/Bindestriche/Sonderzeichen und schreibt in
+*  Großbuchstaben, damit z.B. 'DH-XY 461' und 'DH-XY461' als gleiches
+*  Fahrzeug erkannt werden.
+*----------------------------------------------------------------------*
+FORM normalize_kennzeichen USING    iv_kennzeichen TYPE char20
+                            CHANGING cv_norm        TYPE char20.
+  cv_norm = iv_kennzeichen.
+  TRANSLATE cv_norm TO UPPER CASE.
+  REPLACE ALL OCCURRENCES OF REGEX '[^A-Z0-9]' IN cv_norm WITH ''.
+  CONDENSE cv_norm NO-GAPS.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  MATCH_DATA
+*&---------------------------------------------------------------------*
+*  Bildet je Fahrzeug (Kennzeichen normalisiert) und Ausgangstag eine
+*  Gruppe aus allen Ausgängen dieses Tages und allen zeitlich in Frage
+*  kommenden, noch nicht verplanten Eingängen. Statt jeden Ausgang
+*  einzeln und sofort dem nächstbesten Eingang zuzuordnen (gierig -
+*  das führte bei Fahrzeugen mit mehreren Fahrten/Tag dazu, dass eine
+*  frühere Fahrt den "richtigen" Eingang einer späteren Fahrt
+*  wegschnappen konnte), wird für jede Gruppe die Kombination mit den
+*  geringsten GESAMTkosten gesucht (PERFORM BACKTRACK).
+*
+*  Bewusste Vereinfachung: die Gruppierung erfolgt pro Kalendertag des
+*  Ausgangs. Randfall (selten): reicht der Suchfenster-Puffer einer
+*  sehr späten Fahrt über Mitternacht in den Kandidatenpool des
+*  nächsten Tages hinein, wird dieser Kandidat ggf. schon vom
+*  Vortags-Lauf verplant, bevor die Gruppe des Folgetags an der Reihe
+*  ist (Gruppen werden chronologisch abgearbeitet). Eine tagesüber-
+*  greifende Gesamtoptimierung wäre zwar noch etwas genauer, aber bei
+*  Fahrzeugen mit vielen Fahrten/Monat kombinatorisch nicht mehr
+*  praktikabel - das Sicherheitsnetz GC_MAX_GRUPPENGROESSE greift aus
+*  demselben Grund auch innerhalb eines Tages.
+*----------------------------------------------------------------------*
+FORM match_data.
+
+  TYPES: BEGIN OF ty_gruppenschluessel,
+           kennz_norm TYPE char20,
+           tag        TYPE dats,
+         END OF ty_gruppenschluessel.
+
+  DATA: lt_gruppen  TYPE SORTED TABLE OF ty_gruppenschluessel
+                    WITH UNIQUE KEY kennz_norm tag,
+        lt_au_idx   TYPE ty_idxtab,
+        lt_ei_idx   TYPE ty_idxtab,
+        lt_ei_used  TYPE ty_booltab,
+        lt_current  TYPE ty_zuordtab,
+        lt_best     TYPE ty_zuordtab,
+        lv_kosten0  TYPE ty_cost,
+        lv_bestkost TYPE ty_cost,
+        lv_tag      TYPE dats,
+        lv_zeit     TYPE tims.
+
+  " 1) Eindeutige Gruppen (Kennzeichen + Ausgangstag) ermitteln
+  LOOP AT gt_ausgang ASSIGNING FIELD-SYMBOL(<au0>).
+    CONVERT TIME STAMP <au0>-wiege_ts TIME ZONE sy-zonlo
+      INTO DATE lv_tag TIME lv_zeit.
+    INSERT VALUE #( kennz_norm = <au0>-kennz_norm tag = lv_tag ) INTO TABLE lt_gruppen.
+  ENDLOOP.
+
+  " 2) Gruppen chronologisch abarbeiten
+  LOOP AT lt_gruppen INTO DATA(ls_gruppe).
+
+    CLEAR: lt_au_idx, lt_ei_idx, lt_ei_used, lt_current, lt_best.
+    lv_kosten0  = 0.
+    lv_bestkost = 999999999.
+
+    LOOP AT gt_ausgang ASSIGNING FIELD-SYMBOL(<au1>).
+      CONVERT TIME STAMP <au1>-wiege_ts TIME ZONE sy-zonlo
+        INTO DATE lv_tag TIME lv_zeit.
+      IF <au1>-kennz_norm = ls_gruppe-kennz_norm AND lv_tag = ls_gruppe-tag.
+        APPEND sy-tabix TO lt_au_idx.
+      ENDIF.
+    ENDLOOP.
+
+    " Kandidatenpool: gleiches Kennzeichen, noch nicht verplant. Die
+    " exakte Zeit-/Suchfenster-Prüfung je Paar erfolgt erst in
+    " PERFORM BERECHNE_KOSTEN - hier nur ein Grobfilter über das
+    " Kennzeichen, um den Pool klein zu halten.
+    LOOP AT gt_eingang ASSIGNING FIELD-SYMBOL(<ei1>)
+         WHERE kennz_norm = ls_gruppe-kennz_norm
+           AND markiert   = abap_false.
+      APPEND sy-tabix TO lt_ei_idx.
+    ENDLOOP.
+
+    IF lines( lt_au_idx ) > gc_max_gruppengroesse.
+      PERFORM greedy_fallback USING lt_au_idx lt_ei_idx.
+      CONTINUE.
+    ENDIF.
+
+    DO lines( lt_ei_idx ) TIMES.
+      APPEND abap_false TO lt_ei_used.
+    ENDDO.
+
+    PERFORM backtrack USING 1 lt_au_idx lt_ei_idx
+                    CHANGING lt_ei_used lt_current lv_kosten0 lv_bestkost lt_best.
+
+    LOOP AT lt_best INTO DATA(ls_zuord).
+      PERFORM append_ergebnis USING ls_zuord-au_tabix ls_zuord-ei_tabix.
+    ENDLOOP.
+
+  ENDLOOP.
+
+  " Bei aktivem Routenfilter ist die Ausgabe Eingang-getrieben (siehe
+  " FORM APPEND_KEIN_MATCH_EINGANG): unverplante Ausgänge (andere,
+  " nicht KENOW-relevante Ladungen desselben Fahrzeugs) werden nicht
+  " als eigene Zeile gezeigt, dafür jeder noch unverplante KENOW-
+  " Eingang - aber monatsscharf: Eingänge, die nur wegen des in
+  " FORM GET_DATA beschriebenen Zeitpuffers (GROSS_WDATE > P_DATBIS)
+  " gelesen wurden, dürfen zwar als Match-Partner für einen Ausgang
+  " vom letzten Tag des Zeitraums dienen, sollen aber nicht als
+  " eigenständige "Eingang ohne Match"-Zeile aus einem Folgemonat
+  " auftauchen.
+  IF p_kenow = abap_true.
+    DELETE gt_ergebnis WHERE beleg_eingang IS INITIAL.
+    " 2. Durchlauf: noch offene Eingaenge gegen noch freie Ausgaenge ohne
+    " Kennzeichen-Gleichheit (nur Zeit + Gewicht), Ergebnis = Vorschlag.
+    IF p_fallb = abap_true.
+      PERFORM match_fallback.
+    ENDIF.
+    LOOP AT gt_eingang ASSIGNING FIELD-SYMBOL(<ei_rest>) WHERE markiert = abap_false.
+      CONVERT TIME STAMP <ei_rest>-wiege_ts TIME ZONE sy-zonlo
+        INTO DATE lv_tag TIME lv_zeit.
+      CHECK lv_tag <= p_datbis.
+      PERFORM append_kein_match_eingang USING sy-tabix.
+    ENDLOOP.
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  BERECHNE_KOSTEN
+*&---------------------------------------------------------------------*
+*  Prüft, ob ein Ausgang/Eingang-Paar zeitlich überhaupt zulässig ist
+*  (Eingang nach Ausgang, innerhalb P_SUCHMX Minuten) und liefert,
+*  wenn ja, die "Kosten" dieser Paarung: primär die Gewichtsabweichung
+*  in %, sekundär die Transitzeit in Sekunden als Tie-Breaker - genau
+*  das Kriterium aus dem ursprünglichen Konzept, jetzt aber als
+*  Eingangsgröße für die gruppenweise Optimierung statt für eine
+*  Einzelentscheidung.
+*----------------------------------------------------------------------*
+FORM berechne_kosten USING iv_au_tabix TYPE sy-tabix
+                            iv_ei_tabix TYPE sy-tabix
+                   CHANGING cv_feasible TYPE abap_bool
+                            cv_kosten   TYPE ty_cost.
+
+  FIELD-SYMBOLS: <au> TYPE ty_wiege, <ei> TYPE ty_wiege.
+
+  cv_feasible = abap_false.
+  cv_kosten   = 0.
+
+  READ TABLE gt_ausgang ASSIGNING <au> INDEX iv_au_tabix.
+  READ TABLE gt_eingang ASSIGNING <ei> INDEX iv_ei_tabix.
+
+  IF <ei>-wiege_ts < <au>-wiege_ts.
+    RETURN.
+  ENDIF.
+
+  DATA(lv_secs) = cl_abap_tstmp=>subtract( tstmp1 = <ei>-wiege_ts
+                                           tstmp2 = <au>-wiege_ts ).
+  IF lv_secs > p_suchmx * 60.
+    RETURN.
+  ENDIF.
+
+  DATA(lv_diffpct) = CONV ty_cost( '999.0000' ).
+  IF <au>-nettogewicht <> 0.
+    lv_diffpct = abs( <au>-nettogewicht - <ei>-nettogewicht ) / <au>-nettogewicht * 100.
+  ENDIF.
+
+  cv_feasible = abap_true.
+  cv_kosten   = lv_diffpct * 1000 + lv_secs.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  BACKTRACK
+*&---------------------------------------------------------------------*
+*  Rekursive Branch-and-Bound-Suche über alle zulässigen Zuordnungen
+*  einer Gruppe: für jeden Ausgang (in Reihenfolge IT_AUSGANG_IDX)
+*  entweder unverplant lassen (Strafkosten GC_STRAFE_KEIN_MATCH) oder
+*  einem noch freien, zeitlich zulässigen Eingang zuordnen. Am Ende
+*  jedes vollständigen Zweigs werden die Gesamtkosten mit dem bisher
+*  besten Ergebnis verglichen; CV_CURRENT_COST >= CV_BEST_COST bricht
+*  einen Zweig frühzeitig ab (Pruning), sodass in der Praxis weit
+*  weniger als alle Permutationen durchsucht werden.
+*----------------------------------------------------------------------*
+FORM backtrack USING iv_au_pos       TYPE i
+                      it_ausgang_idx TYPE ty_idxtab
+                      it_eingang_idx TYPE ty_idxtab
+             CHANGING ct_ei_used      TYPE ty_booltab
+                      ct_current      TYPE ty_zuordtab
+                      cv_current_cost TYPE ty_cost
+                      cv_best_cost    TYPE ty_cost
+                      ct_best         TYPE ty_zuordtab.
+
+  IF cv_current_cost >= cv_best_cost.
+    RETURN.
+  ENDIF.
+
+  IF iv_au_pos > lines( it_ausgang_idx ).
+    cv_best_cost = cv_current_cost.
+    ct_best      = ct_current.
+    RETURN.
+  ENDIF.
+
+  DATA(lv_au_tabix) = it_ausgang_idx[ iv_au_pos ].
+  DATA: lv_feasible  TYPE abap_bool,
+        lv_kosten    TYPE ty_cost,
+        lv_next_pos  TYPE i.
+  lv_next_pos = iv_au_pos + 1.
+
+  " Option 1: diesen Ausgang unverplant lassen
+  APPEND VALUE #( au_tabix = lv_au_tabix ei_tabix = 0 ) TO ct_current.
+  cv_current_cost = cv_current_cost + gc_strafe_kein_match.
+  PERFORM backtrack USING lv_next_pos it_ausgang_idx it_eingang_idx
+                  CHANGING ct_ei_used ct_current cv_current_cost cv_best_cost ct_best.
+  cv_current_cost = cv_current_cost - gc_strafe_kein_match.
+  DELETE ct_current INDEX lines( ct_current ).
+
+  " Option 2: einem freien, zeitlich zulässigen Eingang zuordnen
+  LOOP AT it_eingang_idx INTO DATA(lv_ei_tabix).
+    DATA(lv_pos) = sy-tabix.
+    IF ct_ei_used[ lv_pos ] = abap_true.
+      CONTINUE.
+    ENDIF.
+
+    PERFORM berechne_kosten USING lv_au_tabix lv_ei_tabix
+                          CHANGING lv_feasible lv_kosten.
+    IF lv_feasible = abap_false.
+      CONTINUE.
+    ENDIF.
+
+    ct_ei_used[ lv_pos ] = abap_true.
+    APPEND VALUE #( au_tabix = lv_au_tabix ei_tabix = lv_ei_tabix ) TO ct_current.
+    cv_current_cost = cv_current_cost + lv_kosten.
+
+    PERFORM backtrack USING lv_next_pos it_ausgang_idx it_eingang_idx
+                    CHANGING ct_ei_used ct_current cv_current_cost cv_best_cost ct_best.
+
+    cv_current_cost = cv_current_cost - lv_kosten.
+    DELETE ct_current INDEX lines( ct_current ).
+    ct_ei_used[ lv_pos ] = abap_false.
+  ENDLOOP.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  GREEDY_FALLBACK
+*&---------------------------------------------------------------------*
+*  Sicherheitsnetz für Gruppen mit mehr als GC_MAX_GRUPPENGROESSE
+*  Ausgängen am selben Tag (in der Praxis extrem selten): statt der
+*  vollständigen Optimierung wird je Ausgang - in der übergebenen
+*  Reihenfolge - der noch freie Eingang mit den geringsten Kosten
+*  gewählt. Das entspricht dem ursprünglichen (gierigen) Verfahren.
+*----------------------------------------------------------------------*
+FORM greedy_fallback USING it_au_idx TYPE ty_idxtab
+                            it_ei_idx TYPE ty_idxtab.
+
+  DATA: lt_ei_frei     TYPE ty_idxtab,
+        lv_feasible    TYPE abap_bool,
+        lv_kosten      TYPE ty_cost,
+        lv_best_ei     TYPE sy-tabix,
+        lv_best_kosten TYPE ty_cost,
+        lv_best_pos    TYPE sy-tabix.
+
+  lt_ei_frei = it_ei_idx.
+
+  LOOP AT it_au_idx INTO DATA(lv_au).
+    lv_best_ei     = 0.
+    lv_best_kosten = 999999999.
+    lv_best_pos    = 0.
+
+    LOOP AT lt_ei_frei INTO DATA(lv_ei).
+      PERFORM berechne_kosten USING lv_au lv_ei
+                            CHANGING lv_feasible lv_kosten.
+      IF lv_feasible = abap_true AND lv_kosten < lv_best_kosten.
+        lv_best_kosten = lv_kosten.
+        lv_best_ei     = lv_ei.
+        lv_best_pos    = sy-tabix.
+      ENDIF.
+    ENDLOOP.
+
+    IF lv_best_ei > 0.
+      DELETE lt_ei_frei INDEX lv_best_pos.
+    ENDIF.
+    PERFORM append_ergebnis USING lv_au lv_best_ei.
+  ENDLOOP.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  APPEND_ERGEBNIS
+*&---------------------------------------------------------------------*
+*  Schreibt eine Ergebniszeile für einen Ausgang und den ihm
+*  zugeordneten Eingang (IV_EI_TABIX = 0 -> kein Match), inkl.
+*  Status-Klassifikation anhand der Selektionsbild-Toleranzen. Wird
+*  sowohl vom Optimalpfad (PERFORM BACKTRACK-Ergebnis) als auch vom
+*  GREEDY_FALLBACK genutzt, damit die Bewertungslogik nur an einer
+*  Stelle gepflegt werden muss.
+*----------------------------------------------------------------------*
+FORM append_ergebnis USING iv_au_tabix TYPE sy-tabix
+                            iv_ei_tabix TYPE sy-tabix.
+
+  FIELD-SYMBOLS: <au> TYPE ty_wiege, <ei> TYPE ty_wiege.
+
+  READ TABLE gt_ausgang ASSIGNING <au> INDEX iv_au_tabix.
+
+  APPEND INITIAL LINE TO gt_ergebnis ASSIGNING FIELD-SYMBOL(<erg>).
+  <erg>-kennz_norm    = <au>-kennz_norm.
+  <erg>-kennz_ausgang = <au>-kennzeichen.
+  <erg>-beleg_ausgang = <au>-belegnummer.
+  <erg>-ausgangswerk  = <au>-entsorgungsanlage.
+  <erg>-ts_ausgang    = <au>-wiege_ts.
+  <erg>-netto_ausgang = <au>-nettogewicht.
+  PERFORM ts_to_string USING <erg>-ts_ausgang CHANGING <erg>-anzeige_ausgang.
+
+  IF iv_ei_tabix > 0.
+    READ TABLE gt_eingang ASSIGNING <ei> INDEX iv_ei_tabix.
+    <ei>-markiert       = abap_true.
+    <erg>-kennz_eingang = <ei>-kennzeichen.
+    <erg>-beleg_eingang = <ei>-belegnummer.
+    <erg>-ts_eingang    = <ei>-wiege_ts.
+    <erg>-netto_eingang = <ei>-nettogewicht.
+    <erg>-brutto_eingang = <ei>-brutto_gewicht.
+    <erg>-tara_eingang   = <ei>-tara_gewicht.
+    PERFORM ts_to_string USING <erg>-ts_eingang CHANGING <erg>-anzeige_eingang.
+
+    DATA(lv_secs) = cl_abap_tstmp=>subtract( tstmp1 = <ei>-wiege_ts
+                                             tstmp2 = <au>-wiege_ts ).
+    <erg>-transitzeit_min = lv_secs / 60.
+    <erg>-diff_kg         = <erg>-netto_ausgang - <erg>-netto_eingang.
+    IF <erg>-netto_ausgang <> 0.
+      <erg>-diff_pct = abs( <erg>-diff_kg ) / <erg>-netto_ausgang * 100.
+    ENDIF.
+
+    IF <erg>-transitzeit_min >= p_tolmin
+   AND <erg>-transitzeit_min <= p_tolmax
+   AND abs( <erg>-diff_kg )  >= p_difmin
+   AND abs( <erg>-diff_kg )  <= p_difmax
+   AND <erg>-diff_pct        >= p_pctmin
+   AND <erg>-diff_pct        <= p_pctmax.
+      <erg>-status      = 'Sicher'.
+      <erg>-zeile_farbe = 'C500'.     " grün (Format Cfiv: Farbe/Intensiv/Invers)
+    ELSE.
+      <erg>-status      = 'Zu prüfen'.
+      <erg>-zeile_farbe = 'C600'.     " rot
+    ENDIF.
+
+  ELSE.
+    <erg>-status      = 'Ausgang ohne Match'.
+    <erg>-zeile_farbe = 'C100'.       " grau/neutral
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  APPEND_KEIN_MATCH_EINGANG
+*&---------------------------------------------------------------------*
+*  Bei aktivem Routenfilter (P_KENOW) ist die Ausgabe Eingang-
+*  getrieben: ein KENOW-Eingang, für den kein Ausgang gefunden wurde,
+*  bekommt trotzdem eine eigene Zeile mit Status "Eingang ohne Match"
+*  (statt wie sonst nur unverplante Ausgänge als "Ausgang ohne Match"
+*  zu zeigen), siehe FORM MATCH_DATA. Die getrennten Statustexte
+*  machen auf einen Blick klar, auf welcher Seite (Ausgang Seehausen
+*  oder Eingang KENOW) der jeweilige Datensatz ohne Gegenstück ist.
+*----------------------------------------------------------------------*
+FORM append_kein_match_eingang USING iv_ei_tabix TYPE sy-tabix.
+
+  FIELD-SYMBOLS: <ei> TYPE ty_wiege.
+
+  READ TABLE gt_eingang ASSIGNING <ei> INDEX iv_ei_tabix.
+
+  APPEND INITIAL LINE TO gt_ergebnis ASSIGNING FIELD-SYMBOL(<erg>).
+  <erg>-kennz_norm    = <ei>-kennz_norm.
+  <erg>-kennz_eingang = <ei>-kennzeichen.
+  <erg>-beleg_eingang = <ei>-belegnummer.
+  <erg>-ts_eingang    = <ei>-wiege_ts.
+  <erg>-netto_eingang = <ei>-nettogewicht.
+  <erg>-brutto_eingang = <ei>-brutto_gewicht.
+  <erg>-tara_eingang   = <ei>-tara_gewicht.
+  PERFORM ts_to_string USING <erg>-ts_eingang CHANGING <erg>-anzeige_eingang.
+  <erg>-status        = 'Eingang ohne Match'.
+  <erg>-zeile_farbe   = 'C100'.       " grau/neutral
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  MATCH_FALLBACK
+*&---------------------------------------------------------------------*
+*  Zweiter Durchlauf (nur bei P_KENOW und P_FALLB): Fuer jeden noch
+*  unverplanten KENOW-Eingang wird unter den noch freien Ausgaengen
+*  (GT_AUSGANG_VOLL, also auch solchen, die der Kennzeichenfilter in
+*  GET_DATA entfernt hat) ein Partner OHNE Kennzeichen-Gleichheit
+*  gesucht. Kriterien: Ausgang vor dem Eingang, Transitzeit zwischen
+*  P_TOLMIN und P_TOLMAX Minuten, Gewichtsabweichung <= P_PCTMAX %.
+*  Rangfolge der Kandidaten: 1. Aehnlichkeit der Kennzeichen
+*  (Levenshtein 1/2, alles ab 3 gilt als "nicht aehnlich"), 2. Gewichts-
+*  abweichung, 3. Transitzeit. Die Zuordnung erfolgt gierig in dieser
+*  Rangfolge, jeder Ausgang und jeder Eingang nur einmal.
+*  Ergebnis ist ausdruecklich ein VORSCHLAG zur manuellen Pruefung:
+*    'Vorschlag Kennz.'     Kennzeichen unterscheiden sich um max. 2 Zeichen
+*    'Vorschlag Gew./Zeit'  Kennzeichen nicht aehnlich, nur Zeit/Gewicht passen
+*    'Vorschlag Übernacht'  gleiches Kennzeichen, Transitzeit > P_TOLMAX bis
+*                           P_UEBNT Min., Gewicht <= P_UEPCT % (Uebernachtfahrt)
+*  Gefundene Ausgaenge, die der Kennzeichenfilter entfernt hatte, werden
+*  fuer Popups/Importansicht wieder in GT_AUSGANG aufgenommen.
+*----------------------------------------------------------------------*
+FORM match_fallback.
+
+  TYPES: BEGIN OF ty_kand,
+           ei_tabix TYPE i,
+           au_tabix TYPE i,
+           dist     TYPE i,
+           uebn     TYPE abap_bool,   " Uebernacht-/Standzeitfall
+           kosten   TYPE ty_cost,
+         END OF ty_kand.
+
+  DATA: lt_kand   TYPE STANDARD TABLE OF ty_kand WITH DEFAULT KEY,
+        lt_belegt TYPE SORTED TABLE OF char20 WITH UNIQUE KEY table_line,
+        lt_au_use TYPE SORTED TABLE OF char20 WITH UNIQUE KEY table_line,
+        lt_ei_use TYPE SORTED TABLE OF i WITH UNIQUE KEY table_line,
+        lv_tag    TYPE dats,
+        lv_zeit   TYPE tims,
+        lv_pct    TYPE ty_cost,
+        lv_dist   TYPE i,
+        lv_uebn   TYPE abap_bool,
+        lv_kosten TYPE ty_cost,
+        lv_ei_idx TYPE i,
+        lv_au_idx TYPE i,
+        lv_au_pos TYPE i.
+
+  FIELD-SYMBOLS: <au>  TYPE ty_wiege,
+                 <ei>  TYPE ty_wiege,
+                 <k>   TYPE ty_kand,
+                 <erg> TYPE ty_ergebnis.
+
+  " 1) Bereits fest zugeordnete Ausgaenge (aus dem 1. Durchlauf)
+  LOOP AT gt_ergebnis ASSIGNING <erg>
+       WHERE beleg_eingang IS NOT INITIAL
+         AND beleg_ausgang IS NOT INITIAL.
+    INSERT <erg>-beleg_ausgang INTO TABLE lt_belegt.
+  ENDLOOP.
+
+  " 2) Kandidatenpaare offener Eingang <-> freier Ausgang
+  LOOP AT gt_eingang ASSIGNING <ei> WHERE markiert = abap_false.
+    lv_ei_idx = sy-tabix.
+
+    " Eingaenge, die nur wegen des Zeitpuffers gelesen wurden, gehoeren
+    " in den Lauf des Folgezeitraums.
+    CONVERT TIME STAMP <ei>-wiege_ts TIME ZONE sy-zonlo
+      INTO DATE lv_tag TIME lv_zeit.
+    CHECK lv_tag <= p_datbis.
+
+    LOOP AT gt_ausgang_voll ASSIGNING <au>.
+      lv_au_idx = sy-tabix.
+
+      READ TABLE lt_belegt TRANSPORTING NO FIELDS
+           WITH TABLE KEY table_line = <au>-belegnummer.
+      IF sy-subrc = 0.
+        CONTINUE.
+      ENDIF.
+      IF <ei>-wiege_ts < <au>-wiege_ts OR <au>-nettogewicht = 0.
+        CONTINUE.
+      ENDIF.
+
+      DATA(lv_sek) = cl_abap_tstmp=>subtract( tstmp1 = <ei>-wiege_ts
+                                              tstmp2 = <au>-wiege_ts ).
+      IF lv_sek < p_tolmin * 60.
+        CONTINUE.
+      ENDIF.
+
+      " Stufe 1: normale Transitzeit (bis P_TOLMAX). Stufe 2: Uebernacht-/
+      " Standzeitfall (bis P_UEBNT), z.B. letzte Fahrt gegen 17 Uhr, Eingang
+      " erst am Folgetag - nur mit (nahezu) gleichem Kennzeichen und engerer
+      " Gewichtstoleranz (P_UEPCT), weil bei langem Zeitfenster das Gewicht
+      " das entscheidende Kriterium ist.
+      lv_uebn = abap_false.
+      IF lv_sek > p_tolmax * 60.
+        IF lv_sek > p_uebnt * 60.
+          CONTINUE.
+        ENDIF.
+        lv_uebn = abap_true.
+      ENDIF.
+
+      lv_pct = abs( <au>-nettogewicht - <ei>-nettogewicht ) / <au>-nettogewicht * 100.
+      IF lv_uebn = abap_true.
+        IF lv_pct > p_uepct.
+          CONTINUE.
+        ENDIF.
+      ELSEIF lv_pct > p_pctmax.
+        CONTINUE.
+      ENDIF.
+
+      PERFORM levenshtein USING <au>-kennz_norm <ei>-kennz_norm
+                          CHANGING lv_dist.
+      IF lv_dist > 3.
+        lv_dist = 3.
+      ENDIF.
+      IF lv_uebn = abap_true AND lv_dist > 2.
+        CONTINUE.
+      ENDIF.
+
+      IF lv_uebn = abap_true.
+        " Stufe 2: Gewicht dominiert die Rangfolge (bei Stunden Transitzeit sagt
+        " die Zeit wenig), Zeit nur als Tie-Breaker. Offset: erst nach allen
+        " Stufe-1-Kandidaten.
+        lv_kosten = 10000000 + lv_dist * 1000000 + lv_pct * 100000 + lv_sek.
+      ELSE.
+        lv_kosten = lv_dist * 100000 + lv_pct * 1000 + lv_sek.
+      ENDIF.
+
+      APPEND VALUE #( ei_tabix = lv_ei_idx
+                      au_tabix = lv_au_idx
+                      dist     = lv_dist
+                      uebn     = lv_uebn
+                      kosten   = lv_kosten )
+             TO lt_kand.
+    ENDLOOP.
+  ENDLOOP.
+
+  " 3) Gierige Zuordnung in Rangfolge der Kosten
+  SORT lt_kand BY kosten ASCENDING.
+
+  LOOP AT lt_kand ASSIGNING <k>.
+    READ TABLE lt_ei_use TRANSPORTING NO FIELDS
+         WITH TABLE KEY table_line = <k>-ei_tabix.
+    IF sy-subrc = 0.
+      CONTINUE.
+    ENDIF.
+
+    READ TABLE gt_ausgang_voll ASSIGNING <au> INDEX <k>-au_tabix.
+    IF sy-subrc <> 0.
+      CONTINUE.
+    ENDIF.
+    READ TABLE lt_au_use TRANSPORTING NO FIELDS
+         WITH TABLE KEY table_line = <au>-belegnummer.
+    IF sy-subrc = 0.
+      CONTINUE.
+    ENDIF.
+
+    INSERT <k>-ei_tabix INTO TABLE lt_ei_use.
+    INSERT <au>-belegnummer INTO TABLE lt_au_use.
+
+    " Ausgang fuer Popups/Importansicht in GT_AUSGANG sicherstellen
+    READ TABLE gt_ausgang TRANSPORTING NO FIELDS
+         WITH KEY belegnummer = <au>-belegnummer.
+    IF sy-subrc <> 0.
+      APPEND <au> TO gt_ausgang.
+    ENDIF.
+    READ TABLE gt_ausgang TRANSPORTING NO FIELDS
+         WITH KEY belegnummer = <au>-belegnummer.
+    lv_au_pos = sy-tabix.
+
+    PERFORM append_ergebnis USING lv_au_pos <k>-ei_tabix.
+
+    " Status als Vorschlag kennzeichnen (immer pruefen, nie "Sicher")
+    READ TABLE gt_ergebnis ASSIGNING <erg> INDEX lines( gt_ergebnis ).
+    IF <k>-uebn = abap_true.
+      <erg>-status = 'Vorschlag Übernacht'.
+    ELSEIF <k>-dist <= 2.
+      <erg>-status = 'Vorschlag Kennz.'.
+    ELSE.
+      <erg>-status = 'Vorschlag Gew./Zeit'.
+    ENDIF.
+    <erg>-zeile_farbe = 'C300'.         " gelb
+  ENDLOOP.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  LEVENSHTEIN
+*&---------------------------------------------------------------------*
+*  Editierabstand zweier (normalisierter) Kennzeichen: Anzahl der
+*  Einfuege-, Loesch- und Ersetzoperationen. Eigene Implementierung,
+*  um nicht vom Release der ABAP-Funktion DISTANCE abzuhaengen.
+*----------------------------------------------------------------------*
+FORM levenshtein USING    iv_a    TYPE char20
+                          iv_b    TYPE char20
+                 CHANGING cv_dist TYPE i.
+
+  DATA: lt_prev TYPE STANDARD TABLE OF i WITH DEFAULT KEY,
+        lt_curr TYPE STANDARD TABLE OF i WITH DEFAULT KEY,
+        lv_la   TYPE i,
+        lv_lb   TYPE i,
+        lv_i    TYPE i,
+        lv_j    TYPE i,
+        lv_ia   TYPE i,
+        lv_jb   TYPE i,
+        lv_cost TYPE i,
+        lv_del  TYPE i,
+        lv_ins  TYPE i,
+        lv_sub  TYPE i,
+        lv_pos  TYPE i,
+        lv_min  TYPE i.
+
+  lv_la = strlen( iv_a ).
+  lv_lb = strlen( iv_b ).
+  IF lv_la = 0.
+    cv_dist = lv_lb.
+    RETURN.
+  ENDIF.
+  IF lv_lb = 0.
+    cv_dist = lv_la.
+    RETURN.
+  ENDIF.
+
+  DO lv_lb + 1 TIMES.
+    lv_pos = sy-index - 1.
+    APPEND lv_pos TO lt_prev.
+  ENDDO.
+
+  DO lv_la TIMES.
+    lv_i  = sy-index.
+    lv_ia = lv_i - 1.
+    CLEAR lt_curr.
+    APPEND lv_i TO lt_curr.
+
+    DO lv_lb TIMES.
+      lv_j  = sy-index.
+      lv_jb = lv_j - 1.
+      IF iv_a+lv_ia(1) = iv_b+lv_jb(1).
+        lv_cost = 0.
+      ELSE.
+        lv_cost = 1.
+      ENDIF.
+      lv_pos = lv_j + 1.
+      READ TABLE lt_prev INTO lv_del INDEX lv_pos.   " links oben
+      lv_del = lv_del + 1.
+      READ TABLE lt_curr INTO lv_ins INDEX lv_j.     " links
+      lv_ins = lv_ins + 1.
+      READ TABLE lt_prev INTO lv_sub INDEX lv_j.     " diagonal
+      lv_sub = lv_sub + lv_cost.
+      lv_min = lv_del.
+      IF lv_ins < lv_min.
+        lv_min = lv_ins.
+      ENDIF.
+      IF lv_sub < lv_min.
+        lv_min = lv_sub.
+      ENDIF.
+      APPEND lv_min TO lt_curr.
+    ENDDO.
+
+    lt_prev = lt_curr.
+  ENDDO.
+
+  lv_pos = lv_lb + 1.
+  READ TABLE lt_prev INTO cv_dist INDEX lv_pos.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  TS_TO_STRING
+*&---------------------------------------------------------------------*
+*  Wandelt TIMESTAMPL in einen lesbaren String "DD.MM.YYYY HH:MM:SS"
+*  (Benutzerformat) um. Ohne diese Umwandlung zeigt die ALV das Feld
+*  als rohe Dezimalzahl (z.B. "20.250.901.042.956,0000000") an, da
+*  TIMESTAMPL kein Datumsformat, sondern ein gepackter DEC-Typ ist.
+*----------------------------------------------------------------------*
+FORM ts_to_string USING iv_ts   TYPE timestampl
+                CHANGING cv_text TYPE char19.
+  CLEAR cv_text.
+  CHECK iv_ts IS NOT INITIAL.
+
+  DATA: lv_date TYPE dats,
+        lv_time TYPE tims.
+
+  CONVERT TIME STAMP iv_ts TIME ZONE sy-zonlo
+    INTO DATE lv_date TIME lv_time.
+
+  cv_text = |{ lv_date DATE = USER } { lv_time TIME = USER }|.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  DISPLAY_RESULT
+*&---------------------------------------------------------------------*
+*  Interaktive ALV-Ausgabe (Dialoglauf). Zeilenfärbung über TABLE_
+*  in Kombination mit Feld ZEILE_FARBE (klassische SLIS-Technik).
+*----------------------------------------------------------------------*
+FORM display_result.
+
+  DATA: ls_layout TYPE slis_layout_alv.
+
+  " ZEILE_FARBE ist ein einfaches CHAR4-Feld (Format 'Cfiv', siehe
+  " FORM MATCH_DATA), keine Tabelle vom Typ SLIS_T_SPECIALCOL_ALV.
+  " Für diese Art der Zeilenfärbung ist LAYOUT-INFO_FIELDNAME
+  " zuständig, nicht COLTAB_FIELDNAME (das ist für Zellenfärbung über
+  " eine Tabellenspalte je Zeile gedacht).
+  ls_layout-info_fieldname = 'ZEILE_FARBE'.
+  ls_layout-zebra           = abap_true.
+
+  PERFORM fieldcat_aufbauen.
+
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY'
+    EXPORTING
+      i_callback_program      = sy-repid
+      i_callback_user_command  = 'USER_COMMAND_ERG'
+      is_layout                = ls_layout
+      it_fieldcat              = gt_fieldcat
+    TABLES
+      t_outtab                 = gt_ergebnis
+    EXCEPTIONS
+      program_error            = 1
+      OTHERS                   = 2.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  USER_COMMAND_ERG
+*&---------------------------------------------------------------------*
+*  Doppelklick (&IC1) auf eine Zeile der Abgleichsliste oeffnet je nach
+*  Status den passenden Kandidaten-Popup: "Zu pruefen"/"Ausgang ohne
+*  Match" -> alternative Eingaenge (SHOW_KANDIDATEN_POPUP), "Eingang
+*  ohne Match" -> alternative Ausgaenge (SHOW_KANDIDATEN_POPUP_AUSGANG).
+*----------------------------------------------------------------------*
+FORM user_command_erg USING r_ucomm     LIKE sy-ucomm
+                            rs_selfield TYPE slis_selfield.
+  CASE r_ucomm.
+    WHEN '&IC1'.
+      CHECK rs_selfield-tabindex > 0.
+      READ TABLE gt_ergebnis INTO DATA(ls_erg_sel) INDEX rs_selfield-tabindex.
+      CHECK sy-subrc = 0.
+      IF ls_erg_sel-status = 'Eingang ohne Match'.
+        PERFORM show_kandidaten_popup_ausgang USING rs_selfield-tabindex
+                                            CHANGING rs_selfield.
+      ELSE.
+        PERFORM show_kandidaten_popup USING rs_selfield-tabindex
+                                    CHANGING rs_selfield.
+      ENDIF.
+  ENDCASE.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  SHOW_KANDIDATEN_POPUP
+*&---------------------------------------------------------------------*
+*  Zeigt fuer eine "Zu pruefen"- oder "Ausgang ohne Match"-Zeile alle
+*  Eingaenge mit demselben normalisierten Kennzeichen als Auswahl-
+*  Popup (gleiche Logik wie FORM MATCH_DATA, aber ohne Zeitfenster-
+*  Hartfilter, damit auch knapp ausserhalb des Suchfensters liegende
+*  Treffer sichtbar sind). Waehlt der Anwender einen (anderen) Eingang,
+*  wird GT_ERGEBNIS/GT_EINGANG aktualisiert und die ALV-Anzeige neu
+*  geladen; bei "Ausgang ohne Match" bekommt die Zeile dadurch
+*  erstmals einen Status aus Sicher/Zu pruefen.
+*----------------------------------------------------------------------*
+FORM show_kandidaten_popup USING    iv_tabindex TYPE i
+                           CHANGING cs_selfield TYPE slis_selfield.
+
+  TYPES: BEGIN OF ty_kandidat,
+           ei_tabix        TYPE sy-tabix,
+           kennzeichen     TYPE char20,
+           beleg_eingang   TYPE char20,
+           anzeige_eingang TYPE char19,
+           netto_eingang   TYPE p LENGTH 8 DECIMALS 0,
+           diff_kg         TYPE p LENGTH 8 DECIMALS 0,
+           diff_pct        TYPE p LENGTH 6 DECIMALS 2,
+           transit_min     TYPE p LENGTH 6 DECIMALS 1,
+           im_suchfenster  TYPE char3,
+           aktuell         TYPE char3,
+         END OF ty_kandidat.
+
+  DATA: lt_kandidaten TYPE TABLE OF ty_kandidat,
+        lt_fieldcat   TYPE slis_t_fieldcat_alv,
+        ls_selfield   TYPE slis_selfield,
+        lv_exit       TYPE char1,
+        lv_secs       TYPE p LENGTH 12 DECIMALS 0.
+
+  FIELD-SYMBOLS: <erg>    TYPE ty_ergebnis,
+                 <au>     TYPE ty_wiege,
+                 <ei_old> TYPE ty_wiege,
+                 <ei_new> TYPE ty_wiege.
+
+  CHECK iv_tabindex > 0.
+  READ TABLE gt_ergebnis ASSIGNING <erg> INDEX iv_tabindex.
+  CHECK sy-subrc = 0 AND ( <erg>-status = 'Zu prüfen' OR <erg>-status = 'Ausgang ohne Match'
+                        OR <erg>-status CP 'Vorschlag*' ).
+
+  READ TABLE gt_ausgang ASSIGNING <au> WITH KEY belegnummer = <erg>-beleg_ausgang.
+  CHECK sy-subrc = 0.
+
+  LOOP AT gt_eingang ASSIGNING FIELD-SYMBOL(<ei>)
+       WHERE kennz_norm = <au>-kennz_norm
+         AND ( markiert = abap_false OR belegnummer = <erg>-beleg_eingang ).
+
+    APPEND INITIAL LINE TO lt_kandidaten ASSIGNING FIELD-SYMBOL(<kand>).
+    <kand>-ei_tabix      = sy-tabix.
+    <kand>-kennzeichen   = <ei>-kennzeichen.
+    <kand>-beleg_eingang = <ei>-belegnummer.
+    <kand>-netto_eingang = <ei>-nettogewicht.
+    <kand>-aktuell       = COND #( WHEN <ei>-belegnummer = <erg>-beleg_eingang THEN 'Ja' ELSE '' ).
+    PERFORM ts_to_string USING <ei>-wiege_ts CHANGING <kand>-anzeige_eingang.
+
+    IF <ei>-wiege_ts >= <au>-wiege_ts.
+      lv_secs = cl_abap_tstmp=>subtract( tstmp1 = <ei>-wiege_ts tstmp2 = <au>-wiege_ts ).
+      <kand>-transit_min    = lv_secs / 60.
+      <kand>-im_suchfenster = COND #( WHEN lv_secs <= p_suchmx * 60 THEN 'Ja' ELSE '' ).
+    ENDIF.
+
+    <kand>-diff_kg = <au>-nettogewicht - <ei>-nettogewicht.
+    IF <au>-nettogewicht <> 0.
+      <kand>-diff_pct = abs( <kand>-diff_kg ) / <au>-nettogewicht * 100.
+    ENDIF.
+  ENDLOOP.
+
+  IF lines( lt_kandidaten ) = 0.
+    MESSAGE 'Keine alternativen Eingänge mit gleichem Kennzeichen gefunden.' TYPE 'I'.
+    RETURN.
+  ENDIF.
+
+  SORT lt_kandidaten BY transit_min ASCENDING.
+
+  APPEND VALUE #( fieldname = 'KENNZEICHEN'     seltext_m = 'Kennzeichen'        outputlen = 16 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'BELEG_EINGANG'   seltext_m = 'Beleg Eingang'      outputlen = 20 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'ANZEIGE_EINGANG' seltext_m = 'Zeitstempel'        outputlen = 19 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'NETTO_EINGANG'   seltext_m = 'Netto (kg)'         outputlen = 12 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'DIFF_KG'         seltext_m = 'Differenz (kg)'     outputlen = 12 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'DIFF_PCT'        seltext_m = 'Differenz (%)'      outputlen = 10 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'TRANSIT_MIN'     seltext_m = 'Transit (Min.)'     outputlen = 12 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'IM_SUCHFENSTER'  seltext_m = 'Im Suchfenster'     outputlen = 10 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'AKTUELL'         seltext_m = 'Aktuell zugeordnet' outputlen = 10 ) TO lt_fieldcat.
+
+  CALL FUNCTION 'REUSE_ALV_POPUP_TO_SELECT'
+    EXPORTING
+      i_title     = |Mögliche Zuordnungen für { <au>-kennzeichen } { <erg>-anzeige_ausgang }|
+      i_selection = abap_true
+      i_zebra     = abap_true
+      i_tabname   = 'LT_KANDIDATEN'
+      it_fieldcat = lt_fieldcat
+    IMPORTING
+      es_selfield = ls_selfield
+      e_exit      = lv_exit
+    TABLES
+      t_outtab    = lt_kandidaten.
+
+  IF lv_exit = abap_true OR ls_selfield-tabindex = 0.
+    RETURN.
+  ENDIF.
+
+  READ TABLE lt_kandidaten INDEX ls_selfield-tabindex INTO DATA(ls_kandidat).
+  CHECK sy-subrc = 0 AND ls_kandidat-aktuell <> 'Ja'.   " unveraendert -> nichts zu tun
+
+  " alten Eingang wieder freigeben, neuen Eingang markieren
+  IF <erg>-beleg_eingang IS NOT INITIAL.
+    READ TABLE gt_eingang ASSIGNING <ei_old> WITH KEY belegnummer = <erg>-beleg_eingang.
+    IF sy-subrc = 0.
+      <ei_old>-markiert = abap_false.
+    ENDIF.
+  ENDIF.
+
+  READ TABLE gt_eingang ASSIGNING <ei_new> INDEX ls_kandidat-ei_tabix.
+  CHECK sy-subrc = 0.
+  <ei_new>-markiert = abap_true.
+
+  <erg>-kennz_eingang  = <ei_new>-kennzeichen.
+  <erg>-beleg_eingang  = <ei_new>-belegnummer.
+  <erg>-ts_eingang     = <ei_new>-wiege_ts.
+  <erg>-netto_eingang  = <ei_new>-nettogewicht.
+  <erg>-brutto_eingang = <ei_new>-brutto_gewicht.
+  <erg>-tara_eingang   = <ei_new>-tara_gewicht.
+  PERFORM ts_to_string USING <erg>-ts_eingang CHANGING <erg>-anzeige_eingang.
+
+  lv_secs = cl_abap_tstmp=>subtract( tstmp1 = <erg>-ts_eingang tstmp2 = <erg>-ts_ausgang ).
+  <erg>-transitzeit_min = lv_secs / 60.
+  <erg>-diff_kg         = <erg>-netto_ausgang - <erg>-netto_eingang.
+  CLEAR <erg>-diff_pct.
+  IF <erg>-netto_ausgang <> 0.
+    <erg>-diff_pct = abs( <erg>-diff_kg ) / <erg>-netto_ausgang * 100.
+  ENDIF.
+
+  IF <erg>-transitzeit_min >= p_tolmin
+ AND <erg>-transitzeit_min <= p_tolmax
+ AND abs( <erg>-diff_kg )  >= p_difmin
+ AND abs( <erg>-diff_kg )  <= p_difmax
+ AND <erg>-diff_pct        >= p_pctmin
+ AND <erg>-diff_pct        <= p_pctmax.
+    <erg>-status      = 'Sicher'.
+    <erg>-zeile_farbe = 'C500'.
+  ELSE.
+    <erg>-status      = 'Zu prüfen'.
+    <erg>-zeile_farbe = 'C600'.
+  ENDIF.
+
+  cs_selfield-refresh = abap_true.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  SHOW_KANDIDATEN_POPUP_AUSGANG
+*&---------------------------------------------------------------------*
+*  Gegenstueck zu SHOW_KANDIDATEN_POPUP fuer "Eingang ohne Match":
+*  bietet alle GT_ERGEBNIS-Zeilen mit Status "Ausgang ohne Match" und
+*  gleichem normalisiertem Kennzeichen als moegliche Gegenstuecke an.
+*  Waehlt der Anwender einen Ausgang, werden dessen Ausgangsfelder in
+*  die aktuelle "Eingang ohne Match"-Zeile uebernommen, die bisherige
+*  "Ausgang ohne Match"-Zeile entfaellt (beide Zeilen verschmelzen zu
+*  einer), und der Status wird wie in FORM APPEND_ERGEBNIS neu bewertet.
+*----------------------------------------------------------------------*
+FORM show_kandidaten_popup_ausgang USING    iv_tabindex TYPE i
+                                   CHANGING cs_selfield TYPE slis_selfield.
+
+  TYPES: BEGIN OF ty_kandidat_au,
+           erg_tabix       TYPE sy-tabix,
+           kennzeichen     TYPE char20,
+           beleg_ausgang   TYPE char20,
+           ausgangswerk    TYPE char20,
+           anzeige_ausgang TYPE char19,
+           netto_ausgang   TYPE p LENGTH 8 DECIMALS 0,
+           diff_kg         TYPE p LENGTH 8 DECIMALS 0,
+           diff_pct        TYPE p LENGTH 6 DECIMALS 2,
+           transit_min     TYPE p LENGTH 6 DECIMALS 1,
+           im_suchfenster  TYPE char3,
+         END OF ty_kandidat_au.
+
+  DATA: lt_kandidaten TYPE TABLE OF ty_kandidat_au,
+        lt_fieldcat   TYPE slis_t_fieldcat_alv,
+        ls_selfield   TYPE slis_selfield,
+        lv_exit       TYPE char1,
+        lv_secs       TYPE p LENGTH 12 DECIMALS 0,
+        lv_tabix_neu  TYPE sy-tabix.
+
+  FIELD-SYMBOLS: <erg>    TYPE ty_ergebnis,
+                 <erg_au> TYPE ty_ergebnis,
+                 <ei>     TYPE ty_wiege.
+
+  CHECK iv_tabindex > 0.
+  READ TABLE gt_ergebnis ASSIGNING <erg> INDEX iv_tabindex.
+  CHECK sy-subrc = 0 AND <erg>-status = 'Eingang ohne Match'.
+
+  LOOP AT gt_ergebnis ASSIGNING <erg_au>
+       WHERE kennz_norm = <erg>-kennz_norm
+         AND status     = 'Ausgang ohne Match'.
+
+    APPEND INITIAL LINE TO lt_kandidaten ASSIGNING FIELD-SYMBOL(<kand>).
+    <kand>-erg_tabix       = sy-tabix.
+    <kand>-kennzeichen     = <erg_au>-kennz_ausgang.
+    <kand>-beleg_ausgang   = <erg_au>-beleg_ausgang.
+    <kand>-ausgangswerk    = <erg_au>-ausgangswerk.
+    <kand>-anzeige_ausgang = <erg_au>-anzeige_ausgang.
+    <kand>-netto_ausgang   = <erg_au>-netto_ausgang.
+
+    IF <erg>-ts_eingang >= <erg_au>-ts_ausgang.
+      lv_secs = cl_abap_tstmp=>subtract( tstmp1 = <erg>-ts_eingang tstmp2 = <erg_au>-ts_ausgang ).
+      <kand>-transit_min    = lv_secs / 60.
+      <kand>-im_suchfenster = COND #( WHEN lv_secs <= p_suchmx * 60 THEN 'Ja' ELSE '' ).
+    ENDIF.
+
+    <kand>-diff_kg = <erg_au>-netto_ausgang - <erg>-netto_eingang.
+    IF <erg_au>-netto_ausgang <> 0.
+      <kand>-diff_pct = abs( <kand>-diff_kg ) / <erg_au>-netto_ausgang * 100.
+    ENDIF.
+  ENDLOOP.
+
+  IF lines( lt_kandidaten ) = 0.
+    MESSAGE 'Keine Ausgänge ohne Match mit gleichem Kennzeichen gefunden.' TYPE 'I'.
+    RETURN.
+  ENDIF.
+
+  SORT lt_kandidaten BY transit_min ASCENDING.
+
+  APPEND VALUE #( fieldname = 'KENNZEICHEN'     seltext_m = 'Kennzeichen'       outputlen = 16 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'BELEG_AUSGANG'   seltext_m = 'Beleg Ausgang'     outputlen = 20 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'AUSGANGSWERK'    seltext_m = 'Ausgangswerk'      outputlen = 16 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'ANZEIGE_AUSGANG' seltext_m = 'Zeitstempel'       outputlen = 19 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'NETTO_AUSGANG'   seltext_m = 'Netto (kg)'        outputlen = 12 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'DIFF_KG'         seltext_m = 'Differenz (kg)'    outputlen = 12 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'DIFF_PCT'        seltext_m = 'Differenz (%)'     outputlen = 10 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'TRANSIT_MIN'     seltext_m = 'Transit (Min.)'    outputlen = 12 ) TO lt_fieldcat.
+  APPEND VALUE #( fieldname = 'IM_SUCHFENSTER'  seltext_m = 'Im Suchfenster'    outputlen = 10 ) TO lt_fieldcat.
+
+  CALL FUNCTION 'REUSE_ALV_POPUP_TO_SELECT'
+    EXPORTING
+      i_title     = |Mögliche Ausgänge für { <erg>-kennz_eingang } { <erg>-anzeige_eingang }|
+      i_selection = abap_true
+      i_zebra     = abap_true
+      i_tabname   = 'LT_KANDIDATEN'
+      it_fieldcat = lt_fieldcat
+    IMPORTING
+      es_selfield = ls_selfield
+      e_exit      = lv_exit
+    TABLES
+      t_outtab    = lt_kandidaten.
+
+  IF lv_exit = abap_true OR ls_selfield-tabindex = 0.
+    RETURN.
+  ENDIF.
+
+  READ TABLE lt_kandidaten INDEX ls_selfield-tabindex INTO DATA(ls_kandidat).
+  CHECK sy-subrc = 0.
+
+  READ TABLE gt_ergebnis INTO DATA(ls_au_row) INDEX ls_kandidat-erg_tabix.
+  CHECK sy-subrc = 0.
+
+  " gewaehlte "Ausgang ohne Match"-Zeile entfaellt, sie verschmilzt mit
+  " der aktuellen "Eingang ohne Match"-Zeile - Index-Verschiebung durch
+  " das DELETE davor beruecksichtigen, bevor <erg> neu zugewiesen wird.
+  lv_tabix_neu = iv_tabindex.
+  IF ls_kandidat-erg_tabix < iv_tabindex.
+    lv_tabix_neu = iv_tabindex - 1.
+  ENDIF.
+  DELETE gt_ergebnis INDEX ls_kandidat-erg_tabix.
+
+  READ TABLE gt_ergebnis ASSIGNING <erg> INDEX lv_tabix_neu.
+  CHECK sy-subrc = 0.
+
+  <erg>-kennz_ausgang   = ls_au_row-kennz_ausgang.
+  <erg>-beleg_ausgang   = ls_au_row-beleg_ausgang.
+  <erg>-ausgangswerk    = ls_au_row-ausgangswerk.
+  <erg>-ts_ausgang      = ls_au_row-ts_ausgang.
+  <erg>-anzeige_ausgang = ls_au_row-anzeige_ausgang.
+  <erg>-netto_ausgang   = ls_au_row-netto_ausgang.
+
+  READ TABLE gt_eingang ASSIGNING <ei> WITH KEY belegnummer = <erg>-beleg_eingang.
+  IF sy-subrc = 0.
+    <ei>-markiert = abap_true.
+  ENDIF.
+
+  lv_secs = cl_abap_tstmp=>subtract( tstmp1 = <erg>-ts_eingang tstmp2 = <erg>-ts_ausgang ).
+  <erg>-transitzeit_min = lv_secs / 60.
+  <erg>-diff_kg         = <erg>-netto_ausgang - <erg>-netto_eingang.
+  CLEAR <erg>-diff_pct.
+  IF <erg>-netto_ausgang <> 0.
+    <erg>-diff_pct = abs( <erg>-diff_kg ) / <erg>-netto_ausgang * 100.
+  ENDIF.
+
+  IF <erg>-transitzeit_min >= p_tolmin
+ AND <erg>-transitzeit_min <= p_tolmax
+ AND abs( <erg>-diff_kg )  >= p_difmin
+ AND abs( <erg>-diff_kg )  <= p_difmax
+ AND <erg>-diff_pct        >= p_pctmin
+ AND <erg>-diff_pct        <= p_pctmax.
+    <erg>-status      = 'Sicher'.
+    <erg>-zeile_farbe = 'C500'.
+  ELSE.
+    <erg>-status      = 'Zu prüfen'.
+    <erg>-zeile_farbe = 'C600'.
+  ENDIF.
+
+  cs_selfield-refresh = abap_true.
+
+ENDFORM.
+
+FORM fieldcat_aufbauen.
+  " Feldkatalog manuell aufbauen statt über REUSE_ALV_FIELDCATALOG_MERGE
+  " mit I_STRUCTURE_NAME/I_PROGRAM_NAME: TY_ERGEBNIS ist nur ein
+  " lokaler TYPES-Name ohne DDIC-Struktur, dessen Auflösung über die
+  " FM nicht zuverlässig funktioniert. Die FM lieferte GT_FIELDCAT
+  " dadurch leer zurück (Aufruf ohne EXCEPTIONS/SY-SUBRC-Prüfung), was
+  " REUSE_ALV_GRID_DISPLAY -> SET_TABLE_FOR_FIRST_DISPLAY mit dem
+  " Kurzdump NO_FIELDCATALOG_AVAILABLE in SET_SORT_CRITERIA quittiert
+  " hat (siehe ST22). ZEILE_FARBE ist ein rein technisches Feld für
+  " LAYOUT-INFO_FIELDNAME und wird daher bewusst nicht aufgenommen.
+  CLEAR gt_fieldcat.
+
+  APPEND VALUE #( fieldname = 'KENNZ_NORM'      seltext_m = 'Kennzeichen (norm.)' seltext_l = 'Kennzeichen (norm.)' outputlen = 20 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'KENNZ_AUSGANG'   seltext_m = 'Kennzeichen Ausgang' seltext_l = 'Kennzeichen Ausgang' outputlen = 20 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'KENNZ_EINGANG'   seltext_m = 'Kennzeichen Eingang' seltext_l = 'Kennzeichen Eingang' outputlen = 20 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'BELEG_AUSGANG'   seltext_m = 'Beleg Ausgang'       seltext_l = 'Beleg Ausgang'       outputlen = 20 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'AUSGANGSWERK'    seltext_m = 'Ausgangswerk'        seltext_l = 'Ausgangswerk'        outputlen = 16 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'BELEG_EINGANG'   seltext_m = 'Beleg Eingang KENOW' seltext_l = 'Beleg Eingang KENOW' outputlen = 20 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'ANZEIGE_AUSGANG' seltext_m = 'Zeitstempel Ausgang' seltext_l = 'Zeitstempel Ausgang' outputlen = 19 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'ANZEIGE_EINGANG' seltext_m = 'Zeitstempel Eingang' seltext_l = 'Zeitstempel Eingang' outputlen = 19 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'TRANSITZEIT_MIN' seltext_m = 'Transitzeit (Min.)'  seltext_l = 'Transitzeit (Min.)'  outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'NETTO_AUSGANG'   seltext_m = 'Netto Ausgang (kg)'  seltext_l = 'Netto Ausgang (kg)'  outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'NETTO_EINGANG'   seltext_m = 'Netto Eingang (kg)'  seltext_l = 'Netto Eingang (kg)'  outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'BRUTTO_EINGANG'  seltext_m = 'Brutto Eingang (kg)' seltext_l = 'Brutto Eingang (kg)' outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'TARA_EINGANG'    seltext_m = 'Tara Eingang (kg)'   seltext_l = 'Tara Eingang (kg)'   outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'DIFF_KG'         seltext_m = 'Differenz (kg)'      seltext_l = 'Differenz (kg)'      outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'DIFF_PCT'        seltext_m = 'Differenz (%)'       seltext_l = 'Differenz (%)'       outputlen = 10 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'STATUS'          seltext_m = 'Status'              seltext_l = 'Status'              outputlen = 20 ) TO gt_fieldcat.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  BUILD_IMPORT_DATA
+*&---------------------------------------------------------------------*
+*  Importansicht auf Basis der KENOW-Eingangswiegungen (Processtype E).
+*  Die Spalten ohne bekannte Herkunft bleiben leer.
+*----------------------------------------------------------------------*
+FORM build_import_data.
+
+  DATA: lv_tag  TYPE dats,
+        lv_zeit TYPE tims.
+
+  CLEAR gt_import.
+
+  LOOP AT gt_eingang ASSIGNING FIELD-SYMBOL(<ei>).
+    " Nur wegen des Zeitpuffers gelesene Eingänge nicht ausgeben
+    CONVERT TIME STAMP <ei>-wiege_ts TIME ZONE sy-zonlo
+      INTO DATE lv_tag TIME lv_zeit.
+    CHECK lv_tag <= p_datbis.
+
+    APPEND INITIAL LINE TO gt_import ASSIGNING FIELD-SYMBOL(<imp>).
+    <imp>-geschaeftspartner = gc_gp_kenow.
+    <imp>-schichtdat        = <ei>-schichtdat.
+    PERFORM format_kennzeichen USING <ei>-kennzeichen CHANGING <imp>-kennzeichen.
+    <imp>-nettogewicht      = <ei>-nettogewicht.
+    <imp>-bruttogewicht     = <ei>-brutto_gewicht.
+    <imp>-taragewicht       = <ei>-tara_gewicht.
+    <imp>-eh                = <ei>-weight_unit.
+    <imp>-la                = <ei>-processtype.
+    <imp>-ent_papier        = <ei>-gm_flag.
+    DATA(lv_wn) = CONV string( <ei>-pobjnr ).
+    IF lv_wn(2) = 'WE'.
+      SHIFT lv_wn LEFT BY 2 PLACES.
+    ENDIF.
+    SHIFT lv_wn LEFT DELETING LEADING '0'.
+    <imp>-wn_extern         = |{ gc_wn_praefix }{ lv_wn }|.
+    <imp>-befoerderer       = <ei>-yy_bef_bp.
+    SHIFT <imp>-befoerderer LEFT DELETING LEADING '0'.
+    <imp>-befoerderer_id    = <ei>-yy_bef_id.
+    <imp>-entsorgungsanlage = gc_hve_kenow.
+    " Objektnummer = POBJNR der zugeordneten Ausgangswiegung; ohne Match leer
+    READ TABLE gt_ergebnis ASSIGNING FIELD-SYMBOL(<erg>)
+         WITH KEY beleg_eingang = <ei>-belegnummer.
+    IF sy-subrc = 0.
+      <imp>-status = <erg>-status.
+      IF <erg>-status = 'Zu prüfen' OR <erg>-status = 'Eingang ohne Match'
+         OR <erg>-status CP 'Vorschlag*'.
+        <imp>-zeile_farbe = 'C600'.   " rot
+      ENDIF.
+      IF <erg>-beleg_ausgang IS NOT INITIAL.
+        READ TABLE gt_ausgang_voll ASSIGNING FIELD-SYMBOL(<au>)
+             WITH KEY belegnummer = <erg>-beleg_ausgang.
+        IF sy-subrc = 0.
+          <imp>-objektnummer = <au>-pobjnr.
+        ENDIF.
+      ENDIF.
+    ELSE.
+      <imp>-status      = 'Eingang ohne Match'.
+      <imp>-zeile_farbe = 'C600'.
+    ENDIF.
+  ENDLOOP.
+
+  SORT gt_import BY schichtdat kennzeichen.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  FORMAT_KENNZEICHEN
+*&---------------------------------------------------------------------*
+*  Bringt das Rohkennzeichen ins Importformat 'CUX-LU 250' (2-3
+*  Buchstaben, '-', 1-2 Buchstaben, Leerzeichen, Ziffern). Mit
+*  Bindestrich im Rohwert wird der Unterscheidungsbereich daraus
+*  übernommen. Ohne Bindestrich wird aus den Buchstaben abgeleitet
+*  (3 = 2+1, 5 = 3+2, 4 = 3+1 bei bekanntem 3-stelligem Bereich, sonst
+*  2+2). Sonst bleibt der Rohwert unverändert.
+*----------------------------------------------------------------------*
+FORM format_kennzeichen USING    iv_raw TYPE char20
+                        CHANGING cv_out TYPE char20.
+
+  CONSTANTS lc_bereiche3 TYPE string VALUE ' CUX CLP WTM '.
+  DATA: lv_prefix  TYPE string,
+        lv_letters TYPE string,
+        lv_digits  TYPE string.
+
+  DATA(lv_raw) = to_upper( condense( CONV string( iv_raw ) ) ).
+  cv_out = iv_raw.
+
+  FIND '-' IN lv_raw MATCH OFFSET DATA(lv_off).
+  IF sy-subrc = 0.
+    lv_prefix = substring( val = lv_raw len = lv_off ).
+    DATA(lv_rest) = substring( val = lv_raw off = lv_off + 1 ).
+    REPLACE ALL OCCURRENCES OF REGEX '[^A-ZÄÖÜ0-9]' IN lv_rest WITH ''.
+    FIND REGEX '[0-9]' IN lv_rest MATCH OFFSET DATA(lv_dig).
+    CHECK sy-subrc = 0.
+    lv_letters = substring( val = lv_rest len = lv_dig ).
+    lv_digits  = substring( val = lv_rest off = lv_dig ).
+  ELSE.
+    REPLACE ALL OCCURRENCES OF REGEX '[^A-ZÄÖÜ0-9]' IN lv_raw WITH ''.
+    FIND REGEX '[0-9]' IN lv_raw MATCH OFFSET lv_dig.
+    CHECK sy-subrc = 0.
+    DATA(lv_all) = substring( val = lv_raw len = lv_dig ).
+    lv_digits = substring( val = lv_raw off = lv_dig ).
+    DATA(lv_len) = strlen( lv_all ).
+    DATA(lv_p3)  = COND string( WHEN lv_len >= 3 THEN lv_all(3) ).
+    DATA(lv_p3_bekannt) = xsdbool( lv_len >= 3 AND
+                                   lc_bereiche3 CS | { lv_p3 } | ).
+    DATA(lv_plen) = SWITCH i( lv_len
+      WHEN 3 THEN 2
+      WHEN 5 THEN 3
+      WHEN 4 THEN COND i( WHEN lv_p3_bekannt = abap_true THEN 3 ELSE 2 )
+      ELSE 0 ).
+    CHECK lv_plen > 0.
+    lv_prefix  = substring( val = lv_all len = lv_plen ).
+    lv_letters = substring( val = lv_all off = lv_plen ).
+  ENDIF.
+
+  cv_out = |{ lv_prefix }-{ lv_letters } { lv_digits }|.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  DISPLAY_IMPORT
+*&---------------------------------------------------------------------*
+FORM display_import.
+
+  DATA: ls_layout TYPE slis_layout_alv.
+  ls_layout-zebra           = abap_true.
+  ls_layout-info_fieldname  = 'ZEILE_FARBE'.
+
+  CLEAR gt_fieldcat.
+  APPEND VALUE #( fieldname = 'GESCHAEFTSPARTNER' seltext_m = 'Geschäftspartner'  outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'GUID1'             seltext_m = 'GUID-Nummer'       outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'DEBITOR'           seltext_m = 'Debitorennummer'   outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'GUID2'             seltext_m = 'GUID-Nummer'       outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'SCHICHTDAT'        seltext_m = 'SchichtDat'        outputlen = 10 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'KENNZEICHEN'       seltext_m = 'Kfz-Kennz.'        outputlen = 16 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'AVV_CODE'          seltext_m = 'AVV-Code'          outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'NETTOGEWICHT'      seltext_m = 'Nettogewicht'      outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'BRUTTOGEWICHT'     seltext_m = 'Bruttogewicht'     outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'TARAGEWICHT'       seltext_m = 'Taragewicht'       outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'PROBE'             seltext_m = 'Probe'             outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'EH'                seltext_m = 'Eh'                outputlen = 4 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'GUID3'             seltext_m = 'GUID-Nummer'       outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'LA'                seltext_m = 'LA'                outputlen = 3 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'ENT_PAPIER'        seltext_m = 'Ent.Papier'        outputlen = 10 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'VERKAUFSB'         seltext_m = 'Verkaufsb.'        outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'ST'                seltext_m = 'St'                outputlen = 3 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'GUID4'             seltext_m = 'GUID-Nummer'       outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'GUID5'             seltext_m = 'GUID-Nummer'       outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'REINMTH1'          seltext_m = 'ReinMth'           outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'REINMTH2'          seltext_m = 'ReinMth'           outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'REINMTH3'          seltext_m = 'ReinMth'           outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'REINMTH4'          seltext_m = 'ReinMth'           outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'REINMTH5'          seltext_m = 'ReinMth'           outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'ENTSORG_LEER'      seltext_m = 'Entsorgungsanlage' outputlen = 6 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'WN_EXTERN'         seltext_m = 'externe WN KENOW'  outputlen = 20 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'LEER1'             seltext_m = 'leer'              outputlen = 4 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'LEER2'             seltext_m = 'leer'              outputlen = 4 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'BEFOERDERER'       seltext_m = 'Beförderer'        outputlen = 12 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'BEFOERDERER_ID'    seltext_m = 'Beförderer-ID'     outputlen = 14 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'ENTSORGUNGSANLAGE' seltext_m = 'Entsorgungsanlage' outputlen = 16 ) TO gt_fieldcat.
+  APPEND VALUE #( fieldname = 'OBJEKTNUMMER'      seltext_m = 'Objektnummer'      outputlen = 24 ) TO gt_fieldcat.
+
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY'
+    EXPORTING
+      i_callback_program       = sy-repid
+      i_callback_pf_status_set = 'SET_PF_STATUS_IMP'
+      i_callback_user_command  = 'USER_COMMAND_IMP'
+      is_layout                = ls_layout
+      it_fieldcat              = gt_fieldcat
+    TABLES
+      t_outtab                 = gt_import
+    EXCEPTIONS
+      program_error            = 1
+      OTHERS                   = 2.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  SET_PF_STATUS_IMP
+*&---------------------------------------------------------------------*
+FORM set_pf_status_imp USING rt_extab TYPE slis_t_extab.
+  SET PF-STATUS 'ZALV_IMP' EXCLUDING rt_extab.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  USER_COMMAND_IMP
+*&---------------------------------------------------------------------*
+FORM user_command_imp USING r_ucomm     LIKE sy-ucomm
+                            rs_selfield TYPE slis_selfield.
+  CASE r_ucomm.
+    WHEN 'XLS_ROT'.
+      PERFORM export_import_excel.
+  ENDCASE.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  EXPORT_IMPORT_EXCEL
+*&---------------------------------------------------------------------*
+*  Schreibt GT_IMPORT als echtes OOXML-Workbook (.xlsx), damit Zeilen
+*  mit ZEILE_FARBE = 'C600' rot markiert werden - der Standard-ALV-
+*  Export "Tabellenkalkulation" übernimmt keine Zeilenfarben, da
+*  INFO_FIELDNAME nur die Bildschirmanzeige färbt. Das Workbook wird
+*  als ZIP-Paket (CL_ABAP_ZIP) aus den einzelnen OOXML-Teilen gebaut,
+*  da es im System keine Office-Automation/externe Library gibt.
+*----------------------------------------------------------------------*
+FORM export_import_excel.
+
+  " Excel-Datumsepoche (1899-12-30) als TYPE DATS, nicht als Zeichenliteral -
+  " nur D minus D liefert eine echte Kalendertage-Differenz.
+  CONSTANTS lc_excel_epoche TYPE dats VALUE '18991230'.
+
+  DATA: lv_sheet         TYPE string,
+        lv_row           TYPE string,
+        lv_col           TYPE string,
+        lv_ref           TYPE string,
+        lv_type          TYPE c LENGTH 1,
+        lv_style         TYPE i,
+        lv_val           TYPE string,
+        lv_dats          TYPE dats,
+        lv_packed        TYPE p LENGTH 8 DECIMALS 0,
+        lv_serial        TYPE i,
+        lv_colidx        TYPE i,
+        lv_rowidx        TYPE i,
+        lv_fname         TYPE string,
+        lv_path          TYPE string,
+        lv_full          TYPE string,
+        lv_content_types TYPE string,
+        lv_rels          TYPE string,
+        lv_wb_rels       TYPE string,
+        lv_workbook      TYPE string,
+        lv_styles        TYPE string,
+        lv_zip_xstr      TYPE xstring,
+        lt_solix         TYPE solix_tab,
+        lo_zip           TYPE REF TO cl_abap_zip.
+
+  cl_gui_frontend_services=>file_save_dialog(
+    EXPORTING default_extension = 'xlsx'
+              default_file_name = |KENOW_Import_{ p_datvon }_{ p_datbis }|
+              file_filter       = 'Excel (*.xlsx)|*.xlsx|'
+    CHANGING  filename = lv_fname
+              path     = lv_path
+              fullpath = lv_full ).
+  IF lv_full IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  " Kopfzeile aus dem Feldkatalog (Zeile 1, Spaltenstile siehe STYLES.XML unten)
+  lv_rowidx = 1.
+  lv_row    = |<row r="{ lv_rowidx }">|.
+  lv_colidx = 0.
+  LOOP AT gt_fieldcat ASSIGNING FIELD-SYMBOL(<fc>).
+    ADD 1 TO lv_colidx.
+    PERFORM col_letter USING lv_colidx CHANGING lv_col.
+    lv_val = escape( val = <fc>-seltext_m format = cl_abap_format=>e_xml_text ).
+    lv_row = lv_row && |<c r="{ lv_col }{ lv_rowidx }" s="1" t="inlineStr"><is><t xml:space="preserve">{ lv_val }</t></is></c>|.
+  ENDLOOP.
+  lv_row   = lv_row && |</row>|.
+  lv_sheet = lv_row.
+
+  " Datenzeilen; Stil-Index 0/2/3 = normal (Text/Datum/Zahl), 4/5/6 = rot (ZEILE_FARBE = 'C600')
+  LOOP AT gt_import ASSIGNING FIELD-SYMBOL(<imp>).
+    ADD 1 TO lv_rowidx.
+    lv_row    = |<row r="{ lv_rowidx }">|.
+    lv_colidx = 0.
+    LOOP AT gt_fieldcat ASSIGNING <fc>.
+      ADD 1 TO lv_colidx.
+      PERFORM col_letter USING lv_colidx CHANGING lv_col.
+      lv_ref = |{ lv_col }{ lv_rowidx }|.
+
+      ASSIGN COMPONENT <fc>-fieldname OF STRUCTURE <imp> TO FIELD-SYMBOL(<val>).
+      IF sy-subrc <> 0.
+        lv_row = lv_row && |<c r="{ lv_ref }" s="0"/>|.
+        CONTINUE.
+      ENDIF.
+      DESCRIBE FIELD <val> TYPE lv_type.
+
+      CASE lv_type.
+        WHEN 'P'.                                   " Gewichte -> Zahl
+          lv_style  = COND #( WHEN <imp>-zeile_farbe = 'C600' THEN 6 ELSE 3 ).
+          lv_packed = <val>.
+          lv_val    = condense( |{ lv_packed NUMBER = RAW }| ).
+          lv_row    = lv_row && |<c r="{ lv_ref }" s="{ lv_style }"><v>{ lv_val }</v></c>|.
+        WHEN 'D'.                                   " Datum als Excel-Seriennummer (Epoche 1899-12-30)
+          lv_dats = <val>.
+          IF lv_dats IS INITIAL.
+            lv_style = COND #( WHEN <imp>-zeile_farbe = 'C600' THEN 4 ELSE 0 ).
+            lv_row   = lv_row && |<c r="{ lv_ref }" s="{ lv_style }"/>|.
+          ELSE.
+            lv_style  = COND #( WHEN <imp>-zeile_farbe = 'C600' THEN 5 ELSE 2 ).
+            lv_serial = lv_dats - lc_excel_epoche.
+            lv_row    = lv_row && |<c r="{ lv_ref }" s="{ lv_style }"><v>{ lv_serial }</v></c>|.
+          ENDIF.
+        WHEN OTHERS.                                " Text
+          lv_style = COND #( WHEN <imp>-zeile_farbe = 'C600' THEN 4 ELSE 0 ).
+          lv_val   = escape( val = |{ <val> }| format = cl_abap_format=>e_xml_text ).
+          IF lv_val IS INITIAL.
+            lv_row = lv_row && |<c r="{ lv_ref }" s="{ lv_style }"/>|.
+          ELSE.
+            lv_row = lv_row && |<c r="{ lv_ref }" s="{ lv_style }" t="inlineStr"><is><t xml:space="preserve">{ lv_val }</t></is></c>|.
+          ENDIF.
+      ENDCASE.
+    ENDLOOP.
+    lv_row   = lv_row && |</row>|.
+    lv_sheet = lv_sheet && lv_row.
+  ENDLOOP.
+
+  lv_sheet = |<?xml version="1.0" encoding="UTF-8" standalone="yes"?>| &&
+             |<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">| &&
+             |<sheetData>{ lv_sheet }</sheetData></worksheet>|.
+
+  lv_content_types =
+    |<?xml version="1.0" encoding="UTF-8" standalone="yes"?>| &&
+    |<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">| &&
+    |<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>| &&
+    |<Default Extension="xml" ContentType="application/xml"/>| &&
+    |<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>| &&
+    |<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>| &&
+    |<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>| &&
+    |</Types>|.
+
+  lv_rels =
+    |<?xml version="1.0" encoding="UTF-8" standalone="yes"?>| &&
+    |<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">| &&
+    |<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>| &&
+    |</Relationships>|.
+
+  lv_wb_rels =
+    |<?xml version="1.0" encoding="UTF-8" standalone="yes"?>| &&
+    |<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">| &&
+    |<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>| &&
+    |<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>| &&
+    |</Relationships>|.
+
+  lv_workbook =
+    |<?xml version="1.0" encoding="UTF-8" standalone="yes"?>| &&
+    |<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"| &&
+    | xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">| &&
+    |<sheets><sheet name="Import" sheetId="1" r:id="rId1"/></sheets>| &&
+    |</workbook>|.
+
+  " Stil-Indizes (cellXfs): 0 Text, 1 Kopf fett, 2 Datum, 3 Zahl, 4/5/6 dieselben mit rotem Fill
+  lv_styles =
+    |<?xml version="1.0" encoding="UTF-8" standalone="yes"?>| &&
+    |<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">| &&
+    |<numFmts count="1"><numFmt numFmtId="164" formatCode="dd.mm.yyyy"/></numFmts>| &&
+    |<fonts count="2"><font><sz val="10"/><name val="Arial"/></font>| &&
+    |<font><b/><sz val="10"/><name val="Arial"/></font></fonts>| &&
+    |<fills count="3"><fill><patternFill patternType="none"/></fill>| &&
+    |<fill><patternFill patternType="gray125"/></fill>| &&
+    |<fill><patternFill patternType="solid"><fgColor rgb="FFFF9999"/><bgColor rgb="FFFF9999"/></patternFill></fill></fills>| &&
+    |<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>| &&
+    |<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>| &&
+    |<cellXfs count="7">| &&
+    |<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>| &&
+    |<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>| &&
+    |<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>| &&
+    |<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>| &&
+    |<xf numFmtId="0" fontId="0" fillId="2" borderId="0" xfId="0" applyFill="1"/>| &&
+    |<xf numFmtId="164" fontId="0" fillId="2" borderId="0" xfId="0" applyNumberFormat="1" applyFill="1"/>| &&
+    |<xf numFmtId="1" fontId="0" fillId="2" borderId="0" xfId="0" applyNumberFormat="1" applyFill="1"/>| &&
+    |</cellXfs>| &&
+    |</styleSheet>|.
+
+  CREATE OBJECT lo_zip.
+  lo_zip->add( name = '[Content_Types].xml'        content = cl_abap_codepage=>convert_to( source = lv_content_types codepage = 'UTF-8' ) ).
+  lo_zip->add( name = '_rels/.rels'                 content = cl_abap_codepage=>convert_to( source = lv_rels codepage = 'UTF-8' ) ).
+  lo_zip->add( name = 'xl/workbook.xml'             content = cl_abap_codepage=>convert_to( source = lv_workbook codepage = 'UTF-8' ) ).
+  lo_zip->add( name = 'xl/_rels/workbook.xml.rels'  content = cl_abap_codepage=>convert_to( source = lv_wb_rels codepage = 'UTF-8' ) ).
+  lo_zip->add( name = 'xl/styles.xml'               content = cl_abap_codepage=>convert_to( source = lv_styles codepage = 'UTF-8' ) ).
+  lo_zip->add( name = 'xl/worksheets/sheet1.xml'    content = cl_abap_codepage=>convert_to( source = lv_sheet codepage = 'UTF-8' ) ).
+
+  lv_zip_xstr = lo_zip->save( ).
+  lt_solix    = cl_bcs_convert=>xstring_to_solix( lv_zip_xstr ).
+
+  cl_gui_frontend_services=>gui_download(
+    EXPORTING bin_filesize = xstrlen( lv_zip_xstr )
+              filename     = lv_full
+              filetype     = 'BIN'
+    CHANGING  data_tab     = lt_solix
+    EXCEPTIONS OTHERS      = 1 ).
+  IF sy-subrc = 0.
+    MESSAGE 'Excel-Datei wurde gespeichert.' TYPE 'S'.
+  ELSE.
+    MESSAGE 'Excel-Datei konnte nicht gespeichert werden.' TYPE 'E'.
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  COL_LETTER
+*&---------------------------------------------------------------------*
+*  Wandelt eine 1-basierte Spaltennummer in den OOXML-Spaltenbuchstaben
+*  um (1=A, 26=Z, 27=AA, ...).
+*----------------------------------------------------------------------*
+FORM col_letter USING iv_col TYPE i CHANGING cv_letter TYPE string.
+  DATA: lv_n   TYPE i,
+        lv_rem TYPE i.
+  CLEAR cv_letter.
+  lv_n = iv_col.
+  WHILE lv_n > 0.
+    lv_rem    = ( lv_n - 1 ) MOD 26.
+    cv_letter = |{ sy-abcde+lv_rem(1) }{ cv_letter }|.
+    lv_n      = ( lv_n - 1 ) DIV 26.
+  ENDWHILE.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  SAVE_LOG
+*&---------------------------------------------------------------------*
+*  Schreibt das Ergebnis in ZWASTE_ABGL_LOG (Struktur siehe Anlage
+*  in SE11) - dient als Historie/Nachweis, z.B. für die
+*  Wirtschaftsprüfung. LAUFDATUM/LAUFZEIT/LFDNR bilden zusammen mit
+*  MANDT den Schlüssel, damit mehrere Läufe und mehrere Zeilen je
+*  Lauf sauber unterscheidbar bleiben.
+*----------------------------------------------------------------------*
+FORM save_log.
+  DATA: lt_log TYPE TABLE OF zwaste_abgl_log,
+        lv_lfdnr TYPE n LENGTH 6 VALUE '000000'.
+
+  DATA(lv_laufdatum) = sy-datum.
+  DATA(lv_laufzeit)  = sy-uzeit.
+
+  LOOP AT gt_ergebnis ASSIGNING FIELD-SYMBOL(<erg>).
+    ADD 1 TO lv_lfdnr.
+    APPEND INITIAL LINE TO lt_log ASSIGNING FIELD-SYMBOL(<log>).
+    <log>-laufdatum          = lv_laufdatum.
+    <log>-laufzeit           = lv_laufzeit.
+    <log>-lfdnr              = lv_lfdnr.
+    <log>-kennz_norm         = <erg>-kennz_norm.
+    <log>-kennz_ausgang      = <erg>-kennz_ausgang.
+    <log>-kennz_eingang      = <erg>-kennz_eingang.
+    <log>-beleg_ausgang      = <erg>-beleg_ausgang.
+    <log>-beleg_eingang      = <erg>-beleg_eingang.
+    <log>-transitzeit_min    = <erg>-transitzeit_min.
+    <log>-netto_ausgang      = <erg>-netto_ausgang.
+    <log>-netto_eingang      = <erg>-netto_eingang.
+    " BRUTTO_EINGANG/TARA_EINGANG erst befuellen, wenn ZWASTE_ABGL_LOG in SE11 um diese Felder erweitert wurde.
+    <log>-diff_kg            = <erg>-diff_kg.
+    <log>-diff_pct           = <erg>-diff_pct.
+    <log>-status             = <erg>-status.
+    <log>-erstellt_von       = sy-uname.
+
+    CONVERT TIME STAMP <erg>-ts_ausgang TIME ZONE sy-zonlo
+      INTO DATE <log>-wiegedatum_ausgang TIME <log>-wiegezeit_ausgang.
+    IF <erg>-ts_eingang IS NOT INITIAL.
+      CONVERT TIME STAMP <erg>-ts_eingang TIME ZONE sy-zonlo
+        INTO DATE <log>-wiegedatum_eingang TIME <log>-wiegezeit_eingang.
+    ENDIF.
+  ENDLOOP.
+
+  INSERT zwaste_abgl_log FROM TABLE lt_log.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  SEND_MAIL
+*&---------------------------------------------------------------------*
+*  Verschickt die Fälle "Zu prüfen", "Ausgang ohne Match" und "Eingang
+*  ohne Match" an die Fachabteilung. Beispiel mit CL_BCS - an die im
+*  Haus übliche Mail-Lösung/Verteilerliste anpassen.
+*----------------------------------------------------------------------*
+FORM send_mail.
+
+  DATA: lt_body TYPE bcsy_text.
+
+  LOOP AT gt_ergebnis ASSIGNING FIELD-SYMBOL(<erg>)
+       WHERE status <> 'Sicher'.
+    DATA(lv_kennz_anzeige) = COND char20( WHEN <erg>-kennz_ausgang IS NOT INITIAL
+                                           THEN <erg>-kennz_ausgang
+                                           ELSE <erg>-kennz_eingang ).
+    DATA(lv_ts_anzeige) = COND char19( WHEN <erg>-anzeige_ausgang IS NOT INITIAL
+                                        THEN <erg>-anzeige_ausgang
+                                        ELSE <erg>-anzeige_eingang ).
+    APPEND VALUE #(
+      line = |{ lv_kennz_anzeige } | &&
+             |{ lv_ts_anzeige } | &&
+             |Status: { <erg>-status }| ) TO lt_body.
+  ENDLOOP.
+
+  IF lines( lt_body ) = 0.
+    RETURN.  " keine Auffälligkeiten -> keine Mail nötig
+  ENDIF.
+
+  TRY.
+      DATA(lo_send_request) = cl_bcs=>create_persistent( ).
+      DATA(lo_document) = cl_document_bcs=>create_document(
+        i_type    = 'RAW'
+        i_text    = lt_body
+        i_subject = |Wiegedaten-Abgleich Seehausen/KENOW: { lines( lt_body ) } Fälle zu prüfen| ).
+      lo_send_request->set_document( lo_document ).
+      lo_send_request->add_recipient(
+        cl_cam_address_bcs=>create_internet_address( p_mail ) ).
+      lo_send_request->send( ).
+      COMMIT WORK.
+    CATCH cx_bcs INTO DATA(lx_bcs).
+      MESSAGE lx_bcs->get_text( ) TYPE 'I'.
+  ENDTRY.
+
+ENDFORM.
