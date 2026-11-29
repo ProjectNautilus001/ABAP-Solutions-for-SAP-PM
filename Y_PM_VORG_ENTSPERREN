@@ -1,0 +1,165 @@
+*&---------------------------------------------------------------------*
+*& Report Y_PM_VORG_ENTSPERREN
+*&---------------------------------------------------------------------*
+*&
+*&---------------------------------------------------------------------*
+REPORT Y_PM_VORG_ENTSPERREN.
+
+
+*----------------------------------------------------------------------
+* Zweck:
+*   Setzt bzw. nimmt den Systemstatus I0043 (SPER) auf einer Liste
+*   von OVG-Vorgangsobjekten (OBJNR = 'OV...') zurueck, indem das
+*   Kennzeichen INACT fuer I0043 gesetzt wird.
+*
+*   Standardmaessig gibt es fuer Netzplan-/PM-Vorgaenge keine
+*   Business-Transaktion, um I0043 auf Vorgangsebene zu setzen oder
+*   zurueckzunehmen (anders als am Auftragskopf ueber 'LKD'). Daher
+*   der technische Weg ueber STATUS_CHANGE_INTERN.
+*
+*   ZWEI AKTIONEN:
+*     - ENTSPERREN (Standardfall): I0043 wird inaktiv gesetzt.
+*     - SPERREN (nur zu Testzwecken!): I0043 wird aktiv gesetzt, um
+*       sich in DEV/QA einen eigenen Testfall zu erzeugen, da im
+*       Normalbetrieb keine einzeln gesperrten Vorgaenge vorkommen.
+*
+* EMPFOHLENER TESTABLAUF IN DEV:
+*   1. Unkritischen Vorgang waehlen, Aktion = SPERREN, P_TEST = ' '
+*      (Echtlauf) -> erzeugt kuenstlich I0043 auf diesem Vorgang.
+*   2. In JEST pruefen, dass I0043 jetzt aktiv ist.
+*   3. Aktion = ENTSPERREN, erst mit P_TEST = 'X' (Simulation),
+*      dann mit P_TEST = ' ' (Echtlauf).
+*   4. In JEST pruefen, dass I0043 wieder inaktiv ist.
+*   Erst danach denselben Report gegen die echten betroffenen
+*   OV-Nummern aus PM-Auftrag 954080 laufen lassen.
+*
+* WICHTIG:
+*   - Vorher klaeren, ob ein Mobile-/ARGVIS-Prozess I0043 sofort
+*     wieder setzt.
+*   - Ergebnis (wer/wann/welche Objekte) manuell dokumentieren,
+*     da JCDS fuer OVG-Objekte keine Statushistorie fuehrt.
+*----------------------------------------------------------------------
+
+TABLES: jest.
+
+SELECTION-SCREEN BEGIN OF BLOCK b1.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(20) TEXT_A0.
+PARAMETERS:
+  p_unlk RADIOBUTTON GROUP grp DEFAULT 'X',   " Entsperren (Standard)
+  p_lock RADIOBUTTON GROUP grp.               " Sperren (nur zum Testfall erzeugen!)
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(83) TEXT_A1.
+SELECTION-SCREEN END OF LINE.
+
+PARAMETERS:
+  p_test AS CHECKBOX DEFAULT 'X'.                  " Testlauf (keine DB-Aenderung)
+
+SELECT-OPTIONS:
+  s_objnr FOR jest-objnr OBLIGATORY.               " OV-Objektnummern der Vorgaenge
+
+SELECTION-SCREEN END OF BLOCK b1.
+
+INITIALIZATION.
+  TEXT_A0 = 'Aktion:'.
+  TEXT_A1 = 'Links = Entsperren (Regelfall) | Rechts = Sperren (nur zum Testfall erzeugen in DEV)'.
+
+TYPES: BEGIN OF ty_log,
+         objnr   TYPE jest-objnr,
+         aktion  TYPE char12,
+         status  TYPE char20,
+         message TYPE char100,
+       END OF ty_log.
+
+DATA:
+  gt_log    TYPE TABLE OF ty_log,
+  gs_log    TYPE ty_log,
+  gt_status TYPE TABLE OF jstat,
+  gs_status TYPE jstat,
+  gv_inact  TYPE jstat-inact,
+  gv_aktion TYPE char12.
+
+START-OF-SELECTION.
+
+  IF p_lock = 'X'.
+    gv_inact  = space.        " I0043 aktiv setzen = sperren
+    gv_aktion = 'SPERREN'.
+  ELSE.
+    gv_inact  = 'X'.          " I0043 inaktiv setzen = entsperren
+    gv_aktion = 'ENTSPERREN'.
+  ENDIF.
+
+  LOOP AT s_objnr.
+
+    CLEAR: gt_status, gs_status, gs_log.
+    gs_log-objnr  = s_objnr-low.
+    gs_log-aktion = gv_aktion.
+
+    gs_status-stat  = 'I0043'.
+    gs_status-inact = gv_inact.
+    APPEND gs_status TO gt_status.
+
+    CALL FUNCTION 'STATUS_CHANGE_INTERN'
+      EXPORTING
+        check_only = p_test
+        objnr      = s_objnr-low
+      TABLES
+        status     = gt_status
+      EXCEPTIONS
+        object_not_found     = 1
+        status_inconsistent  = 2
+        status_not_allowed   = 3
+        OTHERS               = 4.
+
+    CASE sy-subrc.
+      WHEN 0.
+        IF p_test = 'X'.
+          gs_log-status  = 'TEST OK'.
+          gs_log-message = |{ gv_aktion } waere moeglich (nur simuliert, keine Aenderung)|.
+        ELSE.
+          CALL FUNCTION 'BAPI_TRANSACTION_COMMIT'
+            EXPORTING
+              wait = 'X'.
+          gs_log-status  = gv_aktion.
+          gs_log-message = |I0043 wurde { COND #( WHEN p_lock = 'X' THEN 'aktiv' ELSE 'inaktiv' ) } gesetzt und committed|.
+        ENDIF.
+
+      WHEN 1.
+        gs_log-status  = 'FEHLER'.
+        gs_log-message = 'Objekt nicht gefunden'.
+
+      WHEN 2.
+        gs_log-status  = 'FEHLER'.
+        gs_log-message = 'Status inkonsistent (Statusprofil laesst Aenderung nicht zu)'.
+
+      WHEN 3.
+        gs_log-status  = 'FEHLER'.
+        gs_log-message = 'Statusaenderung nicht erlaubt'.
+
+      WHEN OTHERS.
+        gs_log-status  = 'FEHLER'.
+        gs_log-message = 'Unbekannter Fehler bei STATUS_CHANGE_INTERN'.
+    ENDCASE.
+
+    APPEND gs_log TO gt_log.
+
+  ENDLOOP.
+
+END-OF-SELECTION.
+
+  WRITE: / 'OVG-Objekt', 25 'Aktion', 38 'Ergebnis', 58 'Meldung'.
+  ULINE.
+  LOOP AT gt_log INTO gs_log.
+    WRITE: / gs_log-objnr(22), gs_log-aktion(12), gs_log-status(19), gs_log-message.
+  ENDLOOP.
+
+  SKIP.
+  WRITE: / 'Anzahl verarbeitete Objekte:', lines( gt_log ).
+  IF p_test = 'X'.
+    WRITE: / '>>> TESTLAUF <<< Es wurden KEINE Daten geaendert.'.
+  ELSE.
+    WRITE: / '>>> ECHTLAUF <<< Aenderungen wurden committed.'.
+  ENDIF.
