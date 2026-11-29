@@ -1,0 +1,151 @@
+REPORT y_pm_eigene_rueckmeldungen.
+
+TYPE-POOLS: slis.
+TABLES: afru.
+
+TYPES: BEGIN OF ty_output,
+         budat TYPE afru-budat,
+         aufnr TYPE afru-aufnr,
+         ktext TYPE aufk-ktext,
+         vornr TYPE afru-vornr,
+         ltxa1 TYPE afru-ltxa1,
+         learr TYPE afru-learr,
+         ismnw TYPE afru-ismnw,
+         ismne TYPE afru-ismne,
+         hours TYPE p LENGTH 10 DECIMALS 2,
+         rueck TYPE afru-rueck,
+         rmzhl TYPE afru-rmzhl,
+         aueru TYPE afru-aueru,
+         stokz TYPE afru-stokz,
+       END OF ty_output.
+
+DATA: gt_output   TYPE STANDARD TABLE OF ty_output,
+      gs_output   TYPE ty_output,
+      gt_fieldcat TYPE slis_t_fieldcat_alv,
+      gs_fieldcat TYPE slis_fieldcat_alv,
+      gs_layout   TYPE slis_layout_alv,
+      gv_from     TYPE sy-datum,
+      gv_repid    TYPE sy-repid.
+
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME.
+PARAMETERS: p_von   TYPE sy-datum OBLIGATORY,
+            p_bis   TYPE sy-datum OBLIGATORY,
+            p_storn AS CHECKBOX DEFAULT space.
+SELECTION-SCREEN END OF BLOCK b1.
+
+INITIALIZATION.
+  CONCATENATE sy-datum+0(6) '01' INTO gv_from.
+  p_von = gv_from.
+  p_bis = sy-datum.
+
+AT SELECTION-SCREEN.
+  IF p_von > p_bis.
+    MESSAGE 'Datum von darf nicht nach Datum bis liegen.' TYPE 'E'.
+  ENDIF.
+
+START-OF-SELECTION.
+  PERFORM get_data.
+  IF gt_output IS INITIAL.
+    MESSAGE 'Keine eigenen Rückmeldungen im gewählten Zeitraum gefunden.' TYPE 'S'.
+    RETURN.
+  ENDIF.
+  PERFORM build_fieldcat.
+  PERFORM display_alv.
+
+FORM get_data.
+  REFRESH gt_output.
+
+  IF p_storn = 'X'.
+    SELECT a~budat a~aufnr b~ktext a~vornr a~ltxa1 a~learr
+           a~ismnw a~ismne a~rueck a~rmzhl a~aueru a~stokz
+      INTO CORRESPONDING FIELDS OF TABLE gt_output
+      FROM afru AS a
+      LEFT OUTER JOIN aufk AS b ON b~aufnr = a~aufnr
+      WHERE a~ernam = sy-uname
+        AND a~budat BETWEEN p_von AND p_bis.
+  ELSE.
+    SELECT a~budat a~aufnr b~ktext a~vornr a~ltxa1 a~learr
+           a~ismnw a~ismne a~rueck a~rmzhl a~aueru a~stokz
+      INTO CORRESPONDING FIELDS OF TABLE gt_output
+      FROM afru AS a
+      LEFT OUTER JOIN aufk AS b ON b~aufnr = a~aufnr
+      WHERE a~ernam = sy-uname
+        AND a~budat BETWEEN p_von AND p_bis
+        AND a~stokz = space.
+  ENDIF.
+
+  LOOP AT gt_output INTO gs_output.
+    CLEAR gs_output-hours.
+    CASE gs_output-ismne.
+      WHEN 'MIN'.
+        gs_output-hours = gs_output-ismnw / 60.
+      WHEN 'H'.
+        gs_output-hours = gs_output-ismnw.
+      WHEN 'STD'.
+        gs_output-hours = gs_output-ismnw.
+      WHEN 'HR'.
+        gs_output-hours = gs_output-ismnw.
+    ENDCASE.
+    MODIFY gt_output FROM gs_output INDEX sy-tabix.
+  ENDLOOP.
+
+  SORT gt_output BY budat aufnr vornr rueck rmzhl.
+ENDFORM.
+
+FORM build_fieldcat.
+  REFRESH gt_fieldcat.
+  PERFORM add_field USING 'BUDAT' 'Buchungsdatum'      10 space space.
+  PERFORM add_field USING 'AUFNR' 'Auftrag'             12 space space.
+  PERFORM add_field USING 'KTEXT' 'Auftragskurztext'     30 space space.
+  PERFORM add_field USING 'VORNR' 'Vorgang'               8 space space.
+  PERFORM add_field USING 'LTXA1' 'Rückmeldungstext'     30 space space.
+  PERFORM add_field USING 'LEARR' 'Leistungsart'         10 space space.
+  PERFORM add_field USING 'ISMNW' 'Erfasste Zeit'        13 space space.
+  PERFORM add_field USING 'ISMNE' 'Einheit'               7 space space.
+  PERFORM add_field USING 'HOURS' 'Stunden'              12 'X'   space.
+  PERFORM add_field USING 'RUECK' 'Rückmeldung'          12 space space.
+  PERFORM add_field USING 'RMZHL' 'Zähler'                8 space space.
+  PERFORM add_field USING 'AUERU' 'Endrückmeldung'        8 space 'X'.
+  PERFORM add_field USING 'STOKZ' 'Storniert'             8 space 'X'.
+ENDFORM.
+
+FORM add_field USING p_field TYPE slis_fieldname
+                     p_text  TYPE c
+                     p_len   TYPE i
+                     p_sum   TYPE c
+                     p_check TYPE c.
+  CLEAR gs_fieldcat.
+  gs_fieldcat-fieldname = p_field.
+  gs_fieldcat-seltext_l = p_text.
+  gs_fieldcat-seltext_m = p_text.
+  gs_fieldcat-seltext_s = p_text.
+  gs_fieldcat-outputlen = p_len.
+  gs_fieldcat-do_sum = p_sum.
+  gs_fieldcat-checkbox = p_check.
+  IF p_field = 'HOURS'.
+    gs_fieldcat-decimals_out = 2.
+  ENDIF.
+  APPEND gs_fieldcat TO gt_fieldcat.
+ENDFORM.
+
+FORM display_alv.
+  gv_repid = sy-repid.
+  gs_layout-zebra = 'X'.
+  gs_layout-colwidth_optimize = 'X'.
+
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY'
+    EXPORTING
+      i_callback_program = gv_repid
+      is_layout          = gs_layout
+      it_fieldcat        = gt_fieldcat
+      i_save             = 'A'
+    TABLES
+      t_outtab           = gt_output
+    EXCEPTIONS
+      program_error      = 1
+      OTHERS             = 2.
+
+  IF sy-subrc <> 0.
+    MESSAGE 'Fehler bei der ALV-Ausgabe.' TYPE 'E'.
+  ENDIF.
+ENDFORM.
