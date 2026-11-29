@@ -1,0 +1,66 @@
+*&---------------------------------------------------------------------*
+*& Report Y_DIAG_USER_SESSION_400
+*&---------------------------------------------------------------------*
+*&
+*&---------------------------------------------------------------------*
+REPORT Y_DIAG_USER_SESSION_400.
+
+
+*---------------------------------------------------------------------*
+* Diagnose: aktive Sessions eines beliebigen Users in Mandant 400
+*---------------------------------------------------------------------*
+* Reine Anzeige. Keine Session wird veraendert oder beendet.
+*---------------------------------------------------------------------*
+
+PARAMETERS p_user TYPE syuname OBLIGATORY.
+
+DATA: lo_server_info TYPE REF TO cl_server_info,
+      lt_sessions    TYPE ssi_session_list,
+      ls_session     TYPE ssi_session_info,
+      lv_found       TYPE i.
+
+START-OF-SELECTION.
+
+  TRANSLATE p_user TO UPPER CASE.
+
+  WRITE: / 'Aktive Sessions fuer Benutzer:', p_user.
+  WRITE: / 'Mandant:', '400'.
+  ULINE.
+
+  TRY.
+      CREATE OBJECT lo_server_info.
+
+      lt_sessions = lo_server_info->get_session_list(
+        with_application_info = 0
+        tenant                = '400' ).
+
+    CATCH cx_ssi_no_auth.
+      WRITE: / 'Keine Berechtigung zum Lesen der Session-Liste.'.
+      RETURN.
+  ENDTRY.
+
+  SORT lt_sessions BY server_name logon_hdl logon_id.
+
+  LOOP AT lt_sessions INTO ls_session
+       WHERE user_name = p_user
+         AND tenant    = '400'.
+
+    lv_found = lv_found + 1.
+
+    WRITE: / 'Session:', lv_found.
+    WRITE: / '  Server    :', ls_session-server_name.
+    WRITE: / '  Benutzer  :', ls_session-user_name.
+    WRITE: / '  Mandant   :', ls_session-tenant.
+    WRITE: / '  Logon-HDL :', ls_session-logon_hdl.
+    WRITE: / '  Logon-ID  :', ls_session-logon_id.
+    SKIP.
+
+  ENDLOOP.
+
+  ULINE.
+
+  IF lv_found = 0.
+    WRITE: / 'Keine aktive Session fuer den Benutzer gefunden.'.
+  ELSE.
+    WRITE: / 'Gefundene Session-Eintraege:', lv_found.
+  ENDIF.
