@@ -1,0 +1,433 @@
+*&---------------------------------------------------------------------*
+*& Report  Y_HR_COPY_PERNR
+*&---------------------------------------------------------------------*
+*& Kopiert den HR-Ministamm (PM) einer vorhandenen Personalnummer auf
+*& eine NEUE Personalnummer (Anlage per Einstellungsmaßnahme).
+*& Schritt 1: IT0000/0001/0002 über HR_MAINTAIN_MASTERDATA (Maßnahme),
+*&            nur mit den Feldern, die auch in PA30 eingegeben werden
+*& Schritt 2: weitere Infotypen (0007, 0315) über HR_INFOTYPE_OPERATION
+*&---------------------------------------------------------------------*
+REPORT y_hr_copy_pernr.
+
+*----------------------------------------------------------------------*
+* Selektionsbild
+*----------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE text-b01.
+PARAMETERS: p_src   TYPE pernr_d        OBLIGATORY,
+            p_new   TYPE pernr_d        OBLIGATORY,
+            p_vorna TYPE pa0002-vorna   OBLIGATORY,
+            p_nachn TYPE pa0002-nachn   OBLIGATORY,
+            p_begda TYPE begda          DEFAULT sy-datum OBLIGATORY.
+SELECTION-SCREEN END OF BLOCK b1.
+
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE text-b02.
+PARAMETERS: p_test  AS CHECKBOX DEFAULT 'X',
+            p_list  AS CHECKBOX DEFAULT 'X',
+            p_dial  TYPE c LENGTH 1 DEFAULT '0'.
+SELECTION-SCREEN END OF BLOCK b2.
+
+*----------------------------------------------------------------------*
+* Konstanten / Typen / globale Daten
+*----------------------------------------------------------------------*
+CONSTANTS: gc_endda TYPE endda VALUE '99991231'.
+
+TYPES: ty_t_infty TYPE STANDARD TABLE OF infty WITH DEFAULT KEY,
+       ty_t_name  TYPE STANDARD TABLE OF fieldname WITH DEFAULT KEY.
+
+DATA: gt_more       TYPE ty_t_infty,   " zusätzliche Infotypen
+      gt_skip       TYPE ty_t_name,    " Felder, die nicht übernommen werden
+      gv_infty_loop TYPE infty,        " Schleifenvariable Hauptprogramm
+      gv_error      TYPE c LENGTH 1.
+
+FIELD-SYMBOLS: <gv_name> TYPE fieldname.
+
+*----------------------------------------------------------------------*
+* Hauptprogramm
+*----------------------------------------------------------------------*
+START-OF-SELECTION.
+
+  PERFORM init_tables.
+  PERFORM check_input.
+  IF gv_error = 'X'.
+    RETURN.
+  ENDIF.
+
+* Schritt 1: Einstellung (legt die Personalnummer an)
+  PERFORM hire_new_pernr.
+  IF gv_error = 'X'.
+    PERFORM finish.
+    RETURN.
+  ENDIF.
+
+* Schritt 2: weitere Infotypen
+  LOOP AT gt_more INTO gv_infty_loop.
+    PERFORM copy_infotype USING gv_infty_loop.
+    IF gv_error = 'X'.
+      EXIT.
+    ENDIF.
+  ENDLOOP.
+
+  PERFORM finish.
+
+*&---------------------------------------------------------------------*
+*&      Form  INIT_TABLES
+*&---------------------------------------------------------------------*
+FORM init_tables.
+
+  REFRESH: gt_more, gt_skip.
+
+  APPEND '0007' TO gt_more.
+  APPEND '0315' TO gt_more.
+
+* Technische / schlüsselnahe Felder: werden beim Kopieren geleert
+  APPEND: 'PERNR' TO gt_skip, 'BEGDA' TO gt_skip, 'ENDDA' TO gt_skip,
+          'SUBTY' TO gt_skip, 'OBJPS' TO gt_skip, 'SPRPS' TO gt_skip,
+          'SEQNR' TO gt_skip, 'AEDTM' TO gt_skip, 'UNAME' TO gt_skip,
+          'HISTO' TO gt_skip, 'ITXEX' TO gt_skip, 'REFEX' TO gt_skip,
+          'ORDEX' TO gt_skip, 'ITBLD' TO gt_skip, 'PREAS' TO gt_skip,
+          'FLAG1' TO gt_skip, 'FLAG2' TO gt_skip, 'FLAG3' TO gt_skip,
+          'FLAG4' TO gt_skip, 'GRPVL' TO gt_skip, 'MASSN' TO gt_skip,
+          'MNDAT' TO gt_skip, 'PERID' TO gt_skip, 'CNAME' TO gt_skip,
+          'ENAME' TO gt_skip, 'SNAME' TO gt_skip.
+
+ENDFORM.                    "init_tables
+
+*&---------------------------------------------------------------------*
+*&      Form  CHECK_INPUT
+*&---------------------------------------------------------------------*
+FORM check_input.
+
+  DATA: lv_pernr TYPE pa0000-pernr.
+
+  SELECT SINGLE pernr FROM pa0000 INTO lv_pernr
+    WHERE pernr = p_new.
+  IF sy-subrc = 0.
+    WRITE: / 'Personalnummer', p_new, 'existiert bereits - Abbruch'.
+    gv_error = 'X'.
+    RETURN.
+  ENDIF.
+
+  SELECT SINGLE pernr FROM pa0000 INTO lv_pernr
+    WHERE pernr = p_src.
+  IF sy-subrc <> 0.
+    WRITE: / 'Quell-Personalnummer', p_src, 'nicht vorhanden - Abbruch'.
+    gv_error = 'X'.
+    RETURN.
+  ENDIF.
+
+ENDFORM.                    "check_input
+
+*&---------------------------------------------------------------------*
+*&      Form  HIRE_NEW_PERNR
+*&---------------------------------------------------------------------*
+*       Legt die neue Personalnummer per Maßnahme an (IT0000/0001/0002)
+*       Es werden nur die Felder übergeben, die auch in PA30 von Hand
+*       eingegeben werden (laut aufgezeichnetem Ablauf).
+*----------------------------------------------------------------------*
+FORM hire_new_pernr.
+
+  DATA: lt_prop   TYPE STANDARD TABLE OF pprop,
+        lt_p0000  TYPE STANDARD TABLE OF p0000,
+        lt_p0001  TYPE STANDARD TABLE OF p0001,
+        lt_p0002  TYPE STANDARD TABLE OF p0002,
+        ls_p0000  TYPE p0000,
+        ls_p0001  TYPE p0001,
+        ls_p0002  TYPE p0002,
+        lv_subrc  TYPE sy-subrc,
+        lv_date   TYPE c LENGTH 8,
+        lv_gbpas  TYPE c LENGTH 10,
+        ls_ret    TYPE bapireturn.
+
+* --- Quelldaten lesen ------------------------------------------------
+  CALL FUNCTION 'HR_READ_INFOTYPE'
+    EXPORTING
+      tclas         = 'A'
+      pernr         = p_src
+      infty         = '0000'
+      begda         = sy-datum
+      endda         = sy-datum
+      bypass_buffer = 'X'
+    IMPORTING
+      subrc         = lv_subrc
+    TABLES
+      infty_tab     = lt_p0000.
+  READ TABLE lt_p0000 INTO ls_p0000 INDEX 1.
+  IF lv_subrc <> 0 OR sy-subrc <> 0.
+    WRITE: / 'IT0000 in Quell-PERNR nicht gefunden - Abbruch'.
+    gv_error = 'X'.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'HR_READ_INFOTYPE'
+    EXPORTING
+      tclas         = 'A'
+      pernr         = p_src
+      infty         = '0001'
+      begda         = sy-datum
+      endda         = sy-datum
+      bypass_buffer = 'X'
+    IMPORTING
+      subrc         = lv_subrc
+    TABLES
+      infty_tab     = lt_p0001.
+  READ TABLE lt_p0001 INTO ls_p0001 INDEX 1.
+  IF lv_subrc <> 0 OR sy-subrc <> 0.
+    WRITE: / 'IT0001 in Quell-PERNR nicht gefunden - Abbruch'.
+    gv_error = 'X'.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'HR_READ_INFOTYPE'
+    EXPORTING
+      tclas         = 'A'
+      pernr         = p_src
+      infty         = '0002'
+      begda         = sy-datum
+      endda         = sy-datum
+      bypass_buffer = 'X'
+    IMPORTING
+      subrc         = lv_subrc
+    TABLES
+      infty_tab     = lt_p0002.
+  READ TABLE lt_p0002 INTO ls_p0002 INDEX 1.
+  IF lv_subrc <> 0 OR sy-subrc <> 0.
+    WRITE: / 'IT0002 in Quell-PERNR nicht gefunden - Abbruch'.
+    gv_error = 'X'.
+    RETURN.
+  ENDIF.
+
+* --- Vorschlagswerte wie bei der manuellen Eingabe -------------------
+* IT0000: Beginn (Maßnahme, Werk, PERSG, PERSK gehen als Parameter)
+  lv_date = p_begda.
+  PERFORM add_prop TABLES lt_prop USING '0000' 'P0000-BEGDA' lv_date.
+
+* IT0001: Personalteilbereich, Kostenstelle
+  PERFORM add_prop TABLES lt_prop USING '0001' 'P0001-BTRTL' ls_p0001-btrtl.
+  PERFORM add_prop TABLES lt_prop USING '0001' 'P0001-KOSTL' ls_p0001-kostl.
+
+* IT0002: Anrede, Name, Geburtsdatum, Geschlecht, Nationalität
+  PERFORM add_prop TABLES lt_prop USING '0002' 'Q0002-ANREX' ls_p0002-anred.
+  PERFORM add_prop TABLES lt_prop USING '0002' 'P0002-NACHN' p_nachn.
+  PERFORM add_prop TABLES lt_prop USING '0002' 'P0002-VORNA' p_vorna.
+* Q0002-GBPAS ist ein Textfeld im Format TT.MM.JJJJ
+  CONCATENATE ls_p0002-gbdat+6(2) '.' ls_p0002-gbdat+4(2) '.'
+              ls_p0002-gbdat(4) INTO lv_gbpas.
+  PERFORM add_prop TABLES lt_prop USING '0002' 'Q0002-GBPAS' lv_gbpas.
+  PERFORM add_prop TABLES lt_prop USING '0002' 'P0002-GESCH' ls_p0002-gesch.
+  PERFORM add_prop TABLES lt_prop USING '0002' 'P0002-NATIO' ls_p0002-natio.
+
+* --- Diagnose --------------------------------------------------------
+  IF p_list = 'X'.
+    PERFORM list_props TABLES lt_prop.
+* Werks/Persg/Persk/Btrtl gehen als Parameter, nicht als Prop - separat ausgeben
+    WRITE: / 'Parameter MASSN:', ls_p0000-massn,
+             'WERKS:', ls_p0001-werks,
+             'PERSG:', ls_p0001-persg,
+             'PERSK:', ls_p0001-persk,
+             'BTRTL:', ls_p0001-btrtl.
+    SKIP.
+  ENDIF.
+
+* --- Einstellung ausführen -------------------------------------------
+  CALL FUNCTION 'HR_MAINTAIN_MASTERDATA'
+    EXPORTING
+      pernr              = p_new
+      massn              = ls_p0000-massn
+      actio              = 'INS'
+      tclas              = 'A'
+      begda              = p_begda
+      endda              = gc_endda
+      werks              = ls_p0001-werks
+      persg              = ls_p0001-persg
+      persk              = ls_p0001-persk
+      dialog_mode        = p_dial
+      luw_mode           = '1'
+      no_existence_check = 'X'
+    IMPORTING
+      return             = ls_ret
+    TABLES
+      proposed_values    = lt_prop.
+
+  IF ls_ret-type CA 'EA'.
+    gv_error = 'X'.
+    WRITE: / 'Einstellung fehlgeschlagen:', ls_ret-message.
+    WRITE: / 'Typ:', ls_ret-type.
+    WRITE: / 'Code:', ls_ret-code, 'Log-Nr:', ls_ret-log_no,
+             'Log-Msg-Nr:', ls_ret-log_msg_no.
+    WRITE: / 'V1:', ls_ret-message_v1.
+    WRITE: / 'V2:', ls_ret-message_v2.
+    WRITE: / 'V3:', ls_ret-message_v3.
+    WRITE: / 'V4:', ls_ret-message_v4.
+  ELSE.
+    WRITE: / 'IT0000/0001/0002 für', p_new, 'angelegt.'.
+  ENDIF.
+
+ENDFORM.                    "hire_new_pernr
+
+*&---------------------------------------------------------------------*
+*&      Form  ADD_PROP
+*&---------------------------------------------------------------------*
+FORM add_prop TABLES pt_prop STRUCTURE pprop
+              USING  pv_infty TYPE clike
+                     pv_fname TYPE clike
+                     pv_value TYPE clike.
+
+  CLEAR pt_prop.
+  pt_prop-infty = pv_infty.
+  pt_prop-fname = pv_fname.
+  pt_prop-fval  = pv_value.
+  APPEND pt_prop.
+
+ENDFORM.                    "add_prop
+
+*&---------------------------------------------------------------------*
+*&      Form  LIST_PROPS
+*&---------------------------------------------------------------------*
+*       Listet die Vorschlagswerte (Diagnose)
+*----------------------------------------------------------------------*
+FORM list_props TABLES pt_prop STRUCTURE pprop.
+
+  WRITE: / 'Vorschlagswerte für HR_MAINTAIN_MASTERDATA:'.
+  LOOP AT pt_prop.
+    WRITE: / pt_prop-infty, pt_prop-fname, pt_prop-fval(40).
+  ENDLOOP.
+  SKIP.
+
+ENDFORM.                    "list_props
+
+*&---------------------------------------------------------------------*
+*&      Form  COPY_INFOTYPE
+*&---------------------------------------------------------------------*
+*       Kopiert einen weiteren Infotyp von der Quell- auf die neue PERNR
+*----------------------------------------------------------------------*
+FORM copy_infotype USING pv_infty TYPE infty.
+
+  DATA: lr_tab    TYPE REF TO data,
+        lv_struc  TYPE tabname,
+        lv_subrc  TYPE sy-subrc,
+        lv_name   TYPE fieldname,
+        ls_return TYPE bapireturn1,
+        ls_key    TYPE bapipakey.
+
+  FIELD-SYMBOLS: <lt_tab> TYPE STANDARD TABLE,
+                 <ls_rec> TYPE ANY,
+                 <lv_fld> TYPE ANY.
+
+  CONCATENATE 'P' pv_infty INTO lv_struc.
+  CREATE DATA lr_tab TYPE STANDARD TABLE OF (lv_struc).
+  ASSIGN lr_tab->* TO <lt_tab>.
+
+* Existiert der Infotyp schon (z.B. durch die Maßnahme angelegt)?
+  CALL FUNCTION 'HR_READ_INFOTYPE'
+    EXPORTING
+      tclas         = 'A'
+      pernr         = p_new
+      infty         = pv_infty
+      begda         = p_begda
+      endda         = gc_endda
+      bypass_buffer = 'X'
+    IMPORTING
+      subrc         = lv_subrc
+    TABLES
+      infty_tab     = <lt_tab>.
+  IF lv_subrc = 0 AND <lt_tab> IS NOT INITIAL.
+    WRITE: / 'IT', pv_infty, 'existiert bereits (durch Maßnahme) - übersprungen'.
+    RETURN.
+  ENDIF.
+
+* Quellsatz lesen
+  REFRESH <lt_tab>.
+  CALL FUNCTION 'HR_READ_INFOTYPE'
+    EXPORTING
+      tclas         = 'A'
+      pernr         = p_src
+      infty         = pv_infty
+      begda         = sy-datum
+      endda         = sy-datum
+      bypass_buffer = 'X'
+    IMPORTING
+      subrc         = lv_subrc
+    TABLES
+      infty_tab     = <lt_tab>.
+
+  IF lv_subrc <> 0 OR <lt_tab> IS INITIAL.
+    WRITE: / 'IT', pv_infty, 'in Quell-PERNR nicht vorhanden - übersprungen'.
+    RETURN.
+  ENDIF.
+
+  READ TABLE <lt_tab> ASSIGNING <ls_rec> INDEX 1.
+
+* Schlüssel und Gültigkeit setzen
+  ASSIGN COMPONENT 'PERNR' OF STRUCTURE <ls_rec> TO <lv_fld>.
+  <lv_fld> = p_new.
+  ASSIGN COMPONENT 'BEGDA' OF STRUCTURE <ls_rec> TO <lv_fld>.
+  <lv_fld> = p_begda.
+  ASSIGN COMPONENT 'ENDDA' OF STRUCTURE <ls_rec> TO <lv_fld>.
+  <lv_fld> = gc_endda.
+  ASSIGN COMPONENT 'SEQNR' OF STRUCTURE <ls_rec> TO <lv_fld>.
+  IF sy-subrc = 0.
+    CLEAR <lv_fld>.
+  ENDIF.
+
+* Technische Felder leeren
+  LOOP AT gt_skip ASSIGNING <gv_name>.
+    lv_name = <gv_name>.
+    IF lv_name = 'PERNR' OR lv_name = 'BEGDA' OR lv_name = 'ENDDA'
+       OR lv_name = 'SUBTY' OR lv_name = 'OBJPS' OR lv_name = 'SPRPS'.
+      CONTINUE.                         " Schlüsselfelder behalten
+    ENDIF.
+    ASSIGN COMPONENT lv_name OF STRUCTURE <ls_rec> TO <lv_fld>.
+    IF sy-subrc = 0.
+      CLEAR <lv_fld>.
+    ENDIF.
+  ENDLOOP.
+
+* Anlegen
+  CALL FUNCTION 'HR_INFOTYPE_OPERATION'
+    EXPORTING
+      infty         = pv_infty
+      number        = p_new
+      validityend   = gc_endda
+      validitybegin = p_begda
+      record        = <ls_rec>
+      operation     = 'INS'
+      tclas         = 'A'
+      dialog_mode   = '0'
+      nocommit      = 'X'
+    IMPORTING
+      return        = ls_return
+      key           = ls_key.
+
+  IF ls_return-type CA 'EA'.
+    gv_error = 'X'.
+    WRITE: / 'IT', pv_infty, 'FEHLER:', ls_return-message.
+  ELSE.
+    WRITE: / 'IT', pv_infty, 'angelegt.'.
+  ENDIF.
+
+ENDFORM.                    "copy_infotype
+
+*&---------------------------------------------------------------------*
+*&      Form  FINISH
+*&---------------------------------------------------------------------*
+FORM finish.
+
+  IF gv_error = 'X' OR p_test = 'X'.
+    ROLLBACK WORK.
+    SKIP.
+    IF gv_error = 'X'.
+      WRITE: / 'Fehler aufgetreten - es wurde nichts gespeichert.'.
+    ELSE.
+      WRITE: / 'Testlauf - es wurde nichts gespeichert.'.
+    ENDIF.
+  ELSE.
+    COMMIT WORK AND WAIT.
+    SKIP.
+    WRITE: / 'Personalnummer', p_new, 'wurde angelegt.'.
+  ENDIF.
+
+  CALL FUNCTION 'BAPI_EMPLOYEE_DEQUEUE'
+    EXPORTING
+      number = p_new.
+
+ENDFORM.                    "finish
