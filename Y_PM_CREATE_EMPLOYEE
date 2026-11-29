@@ -1,0 +1,394 @@
+*&---------------------------------------------------------------------*
+*& Report  Y_PM_CREATE_EMPLOYEE
+*&---------------------------------------------------------------------*
+*& Zweck:
+*&   Legt einen PM-Ministamm direkt ueber HR_INFOTYPE_OPERATION an.
+*&
+*&
+*& Grundlage:
+*&   Werte wurden aus Y_PM_EMPLOYEE_READ / ABAP-Initialisierungscode
+*&   einer bestehenden PM-Personalnummer abgeleitet.
+*&
+*& Wichtig:
+*&   - Vorname und Nachname werden ueber das Selektionsbild gesetzt.
+*&   - Gueltigkeitsbeginn wird ueber p_begda gesetzt.
+*&   - Standardmaessig Testmodus aktiv: p_test = X.
+*&   - Im Testmodus wird NOCOMMIT = X verwendet und kein COMMIT WORK
+*&     ausgefuehrt.
+*&
+*&---------------------------------------------------------------------*
+REPORT y_pm_create_employee.
+
+*---------------------------------------------------------------------*
+* Selektionsbild
+*---------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME.
+PARAMETERS:
+  p_pernr TYPE pernr_d   OBLIGATORY,
+  p_vorna TYPE pad_vorna OBLIGATORY,
+  p_nachn TYPE pad_nachn OBLIGATORY,
+  p_begda TYPE begda DEFAULT sy-datum OBLIGATORY,
+  p_test  AS CHECKBOX DEFAULT 'X'.
+SELECTION-SCREEN END OF BLOCK b1.
+
+*---------------------------------------------------------------------*
+* Daten
+*---------------------------------------------------------------------*
+DATA: gv_error    TYPE abap_bool,
+      gv_nocommit TYPE bapiflag.
+
+DATA: gs_p0000 TYPE p0000,
+      gs_p0001 TYPE p0001,
+      gs_p0002 TYPE p0002,
+      gs_p0007 TYPE p0007,
+      gs_p0315 TYPE p0315.
+
+DATA: gs_return TYPE bapireturn1.
+
+*---------------------------------------------------------------------*
+* START-OF-SELECTION
+*---------------------------------------------------------------------*
+START-OF-SELECTION.
+
+  CLEAR gv_error.
+
+  IF p_test = 'X'.
+    gv_nocommit = 'X'.
+  ELSE.
+    gv_nocommit = 'X'.
+  ENDIF.
+
+  PERFORM check_target_free.
+  IF gv_error = abap_true.
+    RETURN.
+  ENDIF.
+
+  PERFORM enqueue_employee.
+  IF gv_error = abap_true.
+    RETURN.
+  ENDIF.
+
+  PERFORM build_p0000.
+  PERFORM insert_infotype USING '0000' gs_p0000.
+
+  IF gv_error = abap_true.
+    PERFORM dequeue_employee.
+    RETURN.
+  ENDIF.
+
+  PERFORM build_p0001.
+  PERFORM insert_infotype USING '0001' gs_p0001.
+
+  IF gv_error = abap_true.
+    PERFORM dequeue_employee.
+    RETURN.
+  ENDIF.
+
+  PERFORM build_p0002.
+  PERFORM insert_infotype USING '0002' gs_p0002.
+
+  IF gv_error = abap_true.
+    PERFORM dequeue_employee.
+    RETURN.
+  ENDIF.
+
+  PERFORM build_p0007.
+  PERFORM insert_infotype USING '0007' gs_p0007.
+
+  IF gv_error = abap_true.
+    PERFORM dequeue_employee.
+    RETURN.
+  ENDIF.
+
+  PERFORM build_p0315.
+  PERFORM insert_infotype USING '0315' gs_p0315.
+
+  PERFORM dequeue_employee.
+
+  IF gv_error = abap_true.
+    WRITE: / 'Anlage wurde wegen Fehlern nicht abgeschlossen.'.
+    RETURN.
+  ENDIF.
+
+  IF p_test = 'X'.
+    ROLLBACK WORK.
+    WRITE: / 'Testlauf abgeschlossen. Es wurde kein COMMIT ausgefuehrt.'.
+  ELSE.
+    COMMIT WORK AND WAIT.
+    WRITE: / 'Anlage abgeschlossen. Bitte Personalnummer in PA30 pruefen:', p_pernr.
+  ENDIF.
+
+*&---------------------------------------------------------------------*
+*&      Form  CHECK_TARGET_FREE
+*&---------------------------------------------------------------------*
+FORM check_target_free.
+
+  DATA: lt_0000 TYPE STANDARD TABLE OF p0000.
+
+  REFRESH lt_0000.
+
+  CALL FUNCTION 'HR_READ_INFOTYPE'
+    EXPORTING
+      pernr           = p_pernr
+      infty           = '0000'
+      begda           = '18000101'
+      endda           = '99991231'
+    TABLES
+      infty_tab       = lt_0000
+    EXCEPTIONS
+      infty_not_found = 1
+      OTHERS          = 2.
+
+  IF sy-subrc = 0 AND lt_0000 IS NOT INITIAL.
+    WRITE: / 'Personalnummer existiert bereits - Abbruch:', p_pernr.
+    gv_error = abap_true.
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  ENQUEUE_EMPLOYEE
+*&---------------------------------------------------------------------*
+FORM enqueue_employee.
+
+  CALL FUNCTION 'HR_EMPLOYEE_ENQUEUE'
+    EXPORTING
+      number = p_pernr
+    EXCEPTIONS
+      OTHERS = 1.
+
+  IF sy-subrc <> 0.
+    WRITE: / 'Personalnummer konnte nicht gesperrt werden:', p_pernr.
+    gv_error = abap_true.
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  DEQUEUE_EMPLOYEE
+*&---------------------------------------------------------------------*
+FORM dequeue_employee.
+
+  CALL FUNCTION 'HR_EMPLOYEE_DEQUEUE'
+    EXPORTING
+      number = p_pernr
+    EXCEPTIONS
+      OTHERS = 1.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  INSERT_INFOTYPE
+*&---------------------------------------------------------------------*
+FORM insert_infotype USING iv_infty TYPE infty
+                           is_record TYPE any.
+
+  DATA: lv_subty    TYPE subty,
+        lv_objps    TYPE objps,
+        lv_endda    TYPE endda,
+        lv_begda    TYPE begda,
+        lv_message  TYPE string.
+
+  FIELD-SYMBOLS: <lv_field> TYPE any.
+
+  CLEAR: gs_return,
+         lv_subty,
+         lv_objps,
+         lv_endda,
+         lv_begda,
+         lv_message.
+
+  lv_endda = '99991231'.
+  lv_begda = p_begda.
+
+  ASSIGN COMPONENT 'SUBTY' OF STRUCTURE is_record TO <lv_field>.
+  IF sy-subrc = 0.
+    lv_subty = <lv_field>.
+  ENDIF.
+
+  ASSIGN COMPONENT 'OBJPS' OF STRUCTURE is_record TO <lv_field>.
+  IF sy-subrc = 0.
+    lv_objps = <lv_field>.
+  ENDIF.
+
+  ASSIGN COMPONENT 'ENDDA' OF STRUCTURE is_record TO <lv_field>.
+  IF sy-subrc = 0.
+    lv_endda = <lv_field>.
+  ENDIF.
+
+  ASSIGN COMPONENT 'BEGDA' OF STRUCTURE is_record TO <lv_field>.
+  IF sy-subrc = 0.
+    lv_begda = <lv_field>.
+  ENDIF.
+
+  CALL FUNCTION 'HR_INFOTYPE_OPERATION'
+    EXPORTING
+      infty         = iv_infty
+      number        = p_pernr
+      subtype       = lv_subty
+      objectid      = lv_objps
+      validityend   = lv_endda
+      validitybegin = lv_begda
+      record        = is_record
+      operation     = 'INS'
+      dialog_mode   = '0'
+      nocommit      = gv_nocommit
+    IMPORTING
+      return        = gs_return.
+
+  IF gs_return-type CA 'EA'.
+    MESSAGE ID gs_return-id TYPE gs_return-type NUMBER gs_return-number
+            WITH gs_return-message_v1
+                 gs_return-message_v2
+                 gs_return-message_v3
+                 gs_return-message_v4
+            INTO lv_message.
+
+    IF lv_message IS INITIAL.
+      lv_message = gs_return-message.
+    ENDIF.
+
+    WRITE: / 'Infotyp', iv_infty, ': Fehler -', lv_message.
+    gv_error = abap_true.
+  ELSE.
+    WRITE: / 'Infotyp', iv_infty, ': angelegt von', lv_begda, 'bis', lv_endda.
+  ENDIF.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  BUILD_P0000
+*&---------------------------------------------------------------------*
+FORM build_p0000.
+
+  CLEAR gs_p0000.
+
+  gs_p0000-pernr = p_pernr.
+  gs_p0000-infty = '0000'.
+  gs_p0000-endda = '99991231'.
+  gs_p0000-begda = p_begda.
+  gs_p0000-massn = '99'.
+  gs_p0000-massg = ''.
+  gs_p0000-stat1 = ''.
+  gs_p0000-stat2 = '3'.
+  gs_p0000-stat3 = '1'.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  BUILD_P0001
+*&---------------------------------------------------------------------*
+FORM build_p0001.
+
+  CLEAR gs_p0001.
+
+  gs_p0001-pernr = p_pernr.
+  gs_p0001-infty = '0001'.
+  gs_p0001-endda = '99991231'.
+  gs_p0001-begda = p_begda.
+  gs_p0001-bukrs = '12'.
+  gs_p0001-werks = '0012'.
+  gs_p0001-persg = '1'.
+  gs_p0001-persk = 'ON'.
+  gs_p0001-btrtl = '0150'.
+  gs_p0001-juper = '0012'.
+  gs_p0001-abkrs = '02'.
+  gs_p0001-kostl = '0000133005'.
+  gs_p0001-orgeh = '00000000'.
+  gs_p0001-plans = '00000000'.
+  gs_p0001-stell = '00000000'.
+  gs_p0001-otype = 'S'.
+  gs_p0001-sbmod = '0012'.
+  gs_p0001-kokrs = '12'.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  BUILD_P0002
+*&---------------------------------------------------------------------*
+FORM build_p0002.
+
+  DATA: lv_nchmc TYPE p0002-nchmc,
+        lv_vnamc TYPE p0002-vnamc.
+
+  CLEAR: gs_p0002,
+         lv_nchmc,
+         lv_vnamc.
+
+  lv_nchmc = p_nachn.
+  TRANSLATE lv_nchmc TO UPPER CASE.
+
+  lv_vnamc = p_vorna.
+  TRANSLATE lv_vnamc TO UPPER CASE.
+
+  gs_p0002-pernr = p_pernr.
+  gs_p0002-infty = '0002'.
+  gs_p0002-endda = '99991231'.
+  gs_p0002-begda = p_begda.
+  gs_p0002-nachn = p_nachn.
+  gs_p0002-vorna = p_vorna.
+  CONCATENATE p_nachn p_vorna INTO gs_p0002-cname SEPARATED BY space.
+  gs_p0002-knznm = '00'.
+  gs_p0002-anred = '2'.
+  gs_p0002-gesch = '2'.
+  gs_p0002-gbdat = '20000101'.
+  gs_p0002-natio = 'DE'.
+  gs_p0002-sprsl = 'D'.
+  gs_p0002-famdt = '00000000'.
+  gs_p0002-anzkd = '0'.
+  gs_p0002-gbpas = '20000101'.
+  gs_p0002-gbjhr = '2000'.
+  gs_p0002-gbmon = '01'.
+  gs_p0002-gbtag = '01'.
+  gs_p0002-nchmc = lv_nchmc.
+  gs_p0002-vnamc = lv_vnamc.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  BUILD_P0007
+*&---------------------------------------------------------------------*
+FORM build_p0007.
+
+  CLEAR gs_p0007.
+
+  gs_p0007-pernr = p_pernr.
+  gs_p0007-infty = '0007'.
+  gs_p0007-endda = '99991231'.
+  gs_p0007-begda = p_begda.
+  gs_p0007-schkz = 'YMRS'.
+  gs_p0007-zterf = '0'.
+  gs_p0007-empct = '100.00'.
+  gs_p0007-mostd = '156.48'.
+  gs_p0007-wostd = '36.00'.
+  gs_p0007-arbst = '8.00'.
+  gs_p0007-wkwdy = '5.00'.
+  gs_p0007-jrstd = '1879.20'.
+  gs_p0007-minta = '0.00'.
+  gs_p0007-maxta = '0.00'.
+  gs_p0007-minwo = '0.00'.
+  gs_p0007-maxwo = '0.00'.
+  gs_p0007-minmo = '0.00'.
+  gs_p0007-maxmo = '0.00'.
+  gs_p0007-minja = '0.00'.
+  gs_p0007-maxja = '0.00'.
+  gs_p0007-zzwst = '0.00'.
+
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  BUILD_P0315
+*&---------------------------------------------------------------------*
+FORM build_p0315.
+
+  CLEAR gs_p0315.
+
+  gs_p0315-pernr = p_pernr.
+  gs_p0315-infty = '0315'.
+  gs_p0315-endda = '99991231'.
+  gs_p0315-begda = p_begda.
+  gs_p0315-kostl = '0000133005'.
+  gs_p0315-lstar = 'IH-2'.
+  gs_p0315-ebelp = '00000'.
+
+ENDFORM.
