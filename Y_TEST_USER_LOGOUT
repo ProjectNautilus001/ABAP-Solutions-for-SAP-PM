@@ -1,0 +1,37 @@
+
+  REPORT y_test_auto_logout.
+
+*---------------------------------------------------------------------*
+* DEV-Test: Auto-Logout für den aktuellen Ausführungskontext
+*---------------------------------------------------------------------*
+* TH_SET_AUTO_LOGOUT besitzt keinen USER-/CLIENT-Parameter.
+* Test daher ausschliesslich mit dem eigenen Benutzer im DEV-System.
+*---------------------------------------------------------------------*
+
+PARAMETERS p_logout TYPE i DEFAULT 60.
+PARAMETERS p_test   AS CHECKBOX DEFAULT space.
+
+START-OF-SELECTION.
+
+  WRITE: / 'TH_SET_AUTO_LOGOUT - DEV-Test'.
+  WRITE: / 'Benutzer :', sy-uname.
+  WRITE: / 'Mandant  :', sy-mandt.
+  WRITE: / 'Testwert :', p_logout.
+
+  IF p_logout <= 0.
+    WRITE: / 'Abbruch: Testwert muss grösser als 0 sein.'.
+    RETURN.
+  ENDIF.
+
+  IF p_test IS INITIAL.
+    WRITE: / 'Kein Auto-Logout gesetzt.'.
+    WRITE: / 'Zum Testen Checkbox p_test markieren.'.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'TH_SET_AUTO_LOGOUT'
+    EXPORTING
+      auto_logout = p_logout.
+
+  WRITE: / 'TH_SET_AUTO_LOGOUT wurde aufgerufen.'.
+  WRITE: / 'Jetzt keine weitere SAP-Aktivität ausführen.'.
