@@ -1,0 +1,320 @@
+*&---------------------------------------------------------------------*
+*& Report  Y_TEST_PO_VGART
+*&---------------------------------------------------------------------*
+*& Test: Übergabe Vergabeart (YMM_VGART) über BAPI_PO_CREATE1 /
+*&       EXTENSIONIN (BAPI_TE_MEPOHEADER / BAPI_TE_MEPOHEADERX)
+*&
+*& ACHTUNG: Legt (ohne Testlauf-Haken) eine echte Bestellung an.
+*&          Nur in DEV ausführen.
+*&
+*& Modus 1 (P_OFFS = 0): Container wird von SAP per
+*&          CL_ABAP_CONTAINER_UTILITIES=>FILL_CONTAINER_C aufgebaut.
+*&          Ergebnis in DEV: YMM_VGART liegt bei Offset 15, YEKKOLIMIT
+*&          belegt 4 Binärzeichen, der Standard schreibt "####V1" in
+*&          EKKO-YMM_VGART (ME 887).
+*& Modus 2 (P_OFFS > 0): Container wird "BlueBuy-artig" als Text
+*&          aufgebaut, YMM_VGART steht an diesem Offset (0-basiert),
+*&          das X-Kennzeichen an Offset 12.
+*&          Ergebnis in DEV: bei P_OFFS = 9 wird die Vergabeart
+*&          korrekt übernommen (Standard liest ab Offset 9).
+*&
+*&---------------------------------------------------------------------*
+*& Author     : Student, Christian
+*& date       : 05.11.2026
+*& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
+*&              Sonstiges/others  ( )                  Modulpool   ( )
+*&
+*&----------------------------------------------------------------------*
+*& Änderungshistorie                                                    *
+*& Datum      Benutzer:                  Grund                          *
+*& ---------- ----------------- --------------------------------------- *
+REPORT y_test_po_vgart.
+
+*---------------------------------------------------------------------*
+* Selektionsbild
+*---------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE text-001.
+PARAMETERS:
+  p_bukrs TYPE bapimepoheader-comp_code DEFAULT '12',
+  p_bsart TYPE bapimepoheader-doc_type  DEFAULT 'YNBW',
+  p_lifnr TYPE bapimepoheader-vendor    DEFAULT '80010436',
+  p_ekorg TYPE bapimepoheader-purch_org DEFAULT '12',
+  p_ekgrp TYPE bapimepoheader-pur_group DEFAULT '129',
+  p_waers TYPE bapimepoheader-currency  DEFAULT 'EUR'.
+SELECTION-SCREEN END OF BLOCK b1.
+
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE text-002.
+PARAMETERS:
+  p_txt   TYPE bapimepoitem-short_text
+          DEFAULT 'WC-BUERSTE PPN WEISS KUNSTSTOFF, RUNDKOPF',
+  p_werks TYPE bapimepoitem-plant      OBLIGATORY,
+  p_matkl TYPE bapimepoitem-matl_group OBLIGATORY,
+  p_menge TYPE bapimepoitem-quantity   DEFAULT 1,
+  p_meins TYPE bapimepoitem-po_unit    DEFAULT 'ST',
+  p_preis TYPE bapimepoitem-net_price  DEFAULT 1,
+  p_mwskz TYPE bapimepoitem-tax_code   OBLIGATORY,
+  p_akont TYPE bapimepoitem-acctasscat DEFAULT 'K',
+  p_dat   TYPE sy-datum.
+SELECTION-SCREEN END OF BLOCK b2.
+
+SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE text-003.
+PARAMETERS:
+  p_sakto TYPE bapimepoaccount-gl_account DEFAULT '67500',
+  p_kostl TYPE bapimepoaccount-costcenter DEFAULT '414100'.
+SELECTION-SCREEN END OF BLOCK b3.
+
+SELECTION-SCREEN BEGIN OF BLOCK b4 WITH FRAME TITLE text-004.
+PARAMETERS:
+  p_vgart TYPE ekko-ymm_vgart DEFAULT 'V7',
+  p_offs  TYPE i              DEFAULT 0,
+  p_test  AS CHECKBOX         DEFAULT space.
+SELECTION-SCREEN END OF BLOCK b4.
+
+*---------------------------------------------------------------------*
+* Daten
+*---------------------------------------------------------------------*
+DATA: ls_hdr   TYPE bapimepoheader,
+      ls_hdrx  TYPE bapimepoheaderx,
+      lt_item  TYPE STANDARD TABLE OF bapimepoitem,
+      ls_item  TYPE bapimepoitem,
+      lt_itemx TYPE STANDARD TABLE OF bapimepoitemx,
+      ls_itemx TYPE bapimepoitemx,
+      lt_sch   TYPE STANDARD TABLE OF bapimeposchedule,
+      ls_sch   TYPE bapimeposchedule,
+      lt_schx  TYPE STANDARD TABLE OF bapimeposchedulx,
+      ls_schx  TYPE bapimeposchedulx,
+      lt_acc   TYPE STANDARD TABLE OF bapimepoaccount,
+      ls_acc   TYPE bapimepoaccount,
+      lt_accx  TYPE STANDARD TABLE OF bapimepoaccountx,
+      ls_accx  TYPE bapimepoaccountx,
+      lt_ext   TYPE STANDARD TABLE OF bapiparex,
+      ls_ext   TYPE bapiparex,
+      lt_ret   TYPE STANDARD TABLE OF bapiret2,
+      ls_ret   TYPE bapiret2,
+      ls_te    TYPE bapi_te_mepoheader,
+      ls_tex   TYPE bapi_te_mepoheaderx,
+      lv_c     TYPE c LENGTH 960,
+      lv_cx    TYPE c LENGTH 960,
+      lv_off   TYPE i,
+      lv_ebeln TYPE ebeln,
+      lv_vgart TYPE ekko-ymm_vgart,
+      lv_lifnr TYPE lifnr,
+      lv_sakto TYPE saknr,
+      lv_kostl TYPE kostl,
+      lv_dat   TYPE sy-datum.
+
+FIELD-SYMBOLS <lfs_x> TYPE x.
+
+INITIALIZATION.
+  p_dat = sy-datum + 14.
+
+START-OF-SELECTION.
+
+*---------------------------------------------------------------------*
+* Konvertierungen (ALPHA)
+*---------------------------------------------------------------------*
+  lv_lifnr = p_lifnr.
+  CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+    EXPORTING input  = lv_lifnr
+    IMPORTING output = lv_lifnr.
+
+  lv_sakto = p_sakto.
+  CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+    EXPORTING input  = lv_sakto
+    IMPORTING output = lv_sakto.
+
+  lv_kostl = p_kostl.
+  CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+    EXPORTING input  = lv_kostl
+    IMPORTING output = lv_kostl.
+
+  lv_dat = p_dat.
+
+*---------------------------------------------------------------------*
+* Kopf
+*---------------------------------------------------------------------*
+  ls_hdr-comp_code  = p_bukrs.
+  ls_hdr-doc_type   = p_bsart.
+  ls_hdr-vendor     = lv_lifnr.
+  ls_hdr-purch_org  = p_ekorg.
+  ls_hdr-pur_group  = p_ekgrp.
+  ls_hdr-currency   = p_waers.
+
+  ls_hdrx-comp_code = 'X'.
+  ls_hdrx-doc_type  = 'X'.
+  ls_hdrx-vendor    = 'X'.
+  ls_hdrx-purch_org = 'X'.
+  ls_hdrx-pur_group = 'X'.
+  ls_hdrx-currency  = 'X'.
+
+*---------------------------------------------------------------------*
+* Position (ohne Material, mit Kontierung)
+*---------------------------------------------------------------------*
+  ls_item-po_item    = '00010'.
+  ls_item-short_text = p_txt.
+  ls_item-plant      = p_werks.
+  ls_item-matl_group = p_matkl.
+  ls_item-quantity   = p_menge.
+  ls_item-po_unit    = p_meins.
+  ls_item-net_price  = p_preis.
+  ls_item-tax_code   = p_mwskz.
+  ls_item-acctasscat = p_akont.
+  APPEND ls_item TO lt_item.
+
+  ls_itemx-po_item    = '00010'.
+  ls_itemx-po_itemx   = 'X'.
+  ls_itemx-short_text = 'X'.
+  ls_itemx-plant      = 'X'.
+  ls_itemx-matl_group = 'X'.
+  ls_itemx-quantity   = 'X'.
+  ls_itemx-po_unit    = 'X'.
+  ls_itemx-net_price  = 'X'.
+  ls_itemx-tax_code   = 'X'.
+  ls_itemx-acctasscat = 'X'.
+  APPEND ls_itemx TO lt_itemx.
+
+*---------------------------------------------------------------------*
+* Einteilung
+*---------------------------------------------------------------------*
+  ls_sch-po_item       = '00010'.
+  ls_sch-sched_line    = '0001'.
+  ls_sch-delivery_date = lv_dat.
+  ls_sch-quantity      = p_menge.
+  APPEND ls_sch TO lt_sch.
+
+  ls_schx-po_item       = '00010'.
+  ls_schx-sched_line    = '0001'.
+  ls_schx-po_itemx      = 'X'.
+  ls_schx-sched_linex   = 'X'.
+  ls_schx-delivery_date = 'X'.
+  ls_schx-quantity      = 'X'.
+  APPEND ls_schx TO lt_schx.
+
+*---------------------------------------------------------------------*
+* Kontierung
+*---------------------------------------------------------------------*
+  ls_acc-po_item    = '00010'.
+  ls_acc-serial_no  = '01'.
+  ls_acc-gl_account = lv_sakto.
+  ls_acc-costcenter = lv_kostl.
+  APPEND ls_acc TO lt_acc.
+
+  ls_accx-po_item    = '00010'.
+  ls_accx-serial_no  = '01'.
+  ls_accx-po_itemx   = 'X'.
+  ls_accx-serial_nox = 'X'.
+  ls_accx-gl_account = 'X'.
+  ls_accx-costcenter = 'X'.
+  APPEND ls_accx TO lt_accx.
+
+*---------------------------------------------------------------------*
+* EXTENSIONIN aufbauen
+*---------------------------------------------------------------------*
+  ls_te-ymm_vgart  = p_vgart.
+  ls_tex-ymm_vgart = 'X'.
+
+  IF p_offs = 0.
+*   Modus 1: Container durch SAP
+    cl_abap_container_utilities=>fill_container_c(
+      EXPORTING im_value = ls_te
+      IMPORTING ex_container = lv_c
+      EXCEPTIONS illegal_parameter_type = 1
+                 OTHERS                 = 2 ).
+    IF sy-subrc <> 0.
+      WRITE: / 'fill_container_c (BAPI_TE_MEPOHEADER) Fehler, subrc =', sy-subrc.
+      RETURN.
+    ENDIF.
+
+    cl_abap_container_utilities=>fill_container_c(
+      EXPORTING im_value = ls_tex
+      IMPORTING ex_container = lv_cx
+      EXCEPTIONS illegal_parameter_type = 1
+                 OTHERS                 = 2 ).
+    IF sy-subrc <> 0.
+      WRITE: / 'fill_container_c (BAPI_TE_MEPOHEADERX) Fehler, subrc =', sy-subrc.
+      RETURN.
+    ENDIF.
+
+    FIND p_vgart IN lv_c MATCH OFFSET lv_off.
+    IF sy-subrc = 0.
+      WRITE: / 'Modus 1 (SAP-Container): YMM_VGART bei Offset', lv_off.
+    ELSE.
+      WRITE: / 'Modus 1 (SAP-Container): YMM_VGART im Container nicht gefunden'.
+    ENDIF.
+  ELSE.
+*   Modus 2: Text-Container mit frei waehlbarem Offset
+    CLEAR: lv_c, lv_cx.
+    lv_c+p_offs(10) = p_vgart.
+    lv_cx+12(1)     = 'X'.
+    WRITE: / 'Modus 2 (manueller Offset): YMM_VGART bei Offset', p_offs.
+  ENDIF.
+
+* Container-Anfang als Hex anzeigen (UTF-16, 2 Byte je Zeichen)
+  ASSIGN lv_c(40) TO <lfs_x> CASTING.
+  WRITE: / 'VALUEPART1 (erste 40 Zeichen, Hex):'.
+  WRITE: / <lfs_x>.
+  WRITE: / 'VALUEPART1 (Text):', lv_c(40).
+
+  CLEAR ls_ext.
+  ls_ext-structure  = 'BAPI_TE_MEPOHEADER'.
+  ls_ext-valuepart1 = lv_c(240).
+  APPEND ls_ext TO lt_ext.
+
+  CLEAR ls_ext.
+  ls_ext-structure  = 'BAPI_TE_MEPOHEADERX'.
+  ls_ext-valuepart1 = lv_cx(240).
+  APPEND ls_ext TO lt_ext.
+
+*---------------------------------------------------------------------*
+* BAPI-Aufruf
+*---------------------------------------------------------------------*
+  CALL FUNCTION 'BAPI_PO_CREATE1'
+    EXPORTING
+      poheader         = ls_hdr
+      poheaderx        = ls_hdrx
+      testrun          = p_test
+    IMPORTING
+      exppurchaseorder = lv_ebeln
+    TABLES
+      return           = lt_ret
+      poitem           = lt_item
+      poitemx          = lt_itemx
+      poschedule       = lt_sch
+      poschedulex      = lt_schx
+      poaccount        = lt_acc
+      poaccountx       = lt_accx
+      extensionin      = lt_ext.
+
+  SKIP.
+  WRITE: / 'RETURN-Meldungen:'.
+  LOOP AT lt_ret INTO ls_ret.
+    WRITE: / ls_ret-type, ls_ret-id, ls_ret-number, ls_ret-message.
+  ENDLOOP.
+
+*---------------------------------------------------------------------*
+* Commit und Ergebnis lesen
+*---------------------------------------------------------------------*
+  SKIP.
+  IF p_test = 'X'.
+    WRITE: / 'Testlauf - keine Bestellung angelegt.'.
+    RETURN.
+  ENDIF.
+
+  IF lv_ebeln IS INITIAL.
+    WRITE: / 'Keine Bestellung angelegt.'.
+    CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'BAPI_TRANSACTION_COMMIT'
+    EXPORTING wait = 'X'.
+
+  SELECT SINGLE ymm_vgart FROM ekko INTO lv_vgart
+    WHERE ebeln = lv_ebeln.
+
+  WRITE: / 'Bestellung', lv_ebeln, ' EKKO-YMM_VGART =', lv_vgart.
+  IF lv_vgart = p_vgart.
+    WRITE: / 'ERGEBNIS: Vergabeart wurde uebernommen.'.
+  ELSE.
+    WRITE: / 'ERGEBNIS: Vergabeart NICHT uebernommen (erwartet:', p_vgart, ').'.
+  ENDIF.
