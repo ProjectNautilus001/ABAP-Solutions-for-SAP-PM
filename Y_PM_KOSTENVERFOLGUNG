@@ -10,7 +10,7 @@
 *&---------------------------------------------------------------------*
 *&---------------------------------------------------------------------*
 *&
-*& Author     : ProjektNautilus
+*& Author     : Student, Christian
 *& date       : 21.09.2026
 *& kind of p. : Report    (x)     Batch-Input ( )      Include   ( )
 *&              Sonstiges/others  ( )                  Modulpool   ( )
@@ -67,8 +67,8 @@ TYPES: BEGIN OF ty_par,
        END OF ty_par.
 
 *----------------------------------------------------------------------*
-* Selektionsbild (Textelement TEXT-B01 und Selektionstexte pflegen;
-* TEXT-B02 wird nicht mehr benötigt, da Block b2 entfernt wurde)
+* Selektionsbild (Textelemente TEXT-B01/B02/B03 und
+* Selektionstexte pflegen)
 *----------------------------------------------------------------------*
 DATA: gv_kostl TYPE kostl,
       gv_kstar TYPE kstar,
@@ -84,19 +84,75 @@ SELECT-OPTIONS: s_kostl FOR gv_kostl,   " zusätzliche Einzelkostenstellen
                 s_aufnr FOR gv_aufnr.   " PM-Aufträge für ausst. Abrechnung
 SELECTION-SCREEN END OF BLOCK b1.
 
-* Planversionen und Plan/Prognose-Auswahl: bewusst nicht auf dem
-* Selektionsbild sichtbar. Die Werte sind über DEFAULT fest
-* vorgegeben und werden bei der Ausführung wie gewohnt berücksichtigt.
-PARAMETERS: p_v_pl TYPE versn DEFAULT '000' NO-DISPLAY,
-            p_v_p1 TYPE versn DEFAULT 'yp1' NO-DISPLAY,
-            p_v_p2 TYPE versn DEFAULT 'yp2' NO-DISPLAY,
-            p_v_p3 TYPE versn DEFAULT 'yp3' NO-DISPLAY,
-            p_v_hr TYPE versn NO-DISPLAY.
-PARAMETERS: r_pl RADIOBUTTON GROUP sel DEFAULT 'X' MODIF ID rb1,
-            r_p1 RADIOBUTTON GROUP sel MODIF ID rb1,
-            r_p2 RADIOBUTTON GROUP sel MODIF ID rb1,
-            r_p3 RADIOBUTTON GROUP sel MODIF ID rb1,
-            r_hr RADIOBUTTON GROUP sel MODIF ID rb1.
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE TEXT-b02.
+* Je Zeile: CO-Version links, zugehöriger Radiobutton rechts auf
+* fester Spaltenposition. Innerhalb BEGIN/END OF LINE erzeugt SAP
+* KEINE automatischen Labels mehr - daher je Feld ein eigenes
+* SELECTION-SCREEN COMMENT ... FOR FIELD, das den Text automatisch
+* aus den gepflegten Selektionstexten des jeweiligen Feldes zieht.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) FOR FIELD p_v_pl.
+PARAMETERS p_v_pl TYPE versn DEFAULT '000'.
+SELECTION-SCREEN POSITION 45.
+PARAMETERS r_pl RADIOBUTTON GROUP sel DEFAULT 'X'.
+SELECTION-SCREEN COMMENT 49(30) FOR FIELD r_pl.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) FOR FIELD p_v_p1.
+PARAMETERS p_v_p1 TYPE versn DEFAULT 'YP1'.
+SELECTION-SCREEN POSITION 45.
+PARAMETERS r_p1 RADIOBUTTON GROUP sel.
+SELECTION-SCREEN COMMENT 49(30) FOR FIELD r_p1.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) FOR FIELD p_v_p2.
+PARAMETERS p_v_p2 TYPE versn DEFAULT 'YP2'.
+SELECTION-SCREEN POSITION 45.
+PARAMETERS r_p2 RADIOBUTTON GROUP sel.
+SELECTION-SCREEN COMMENT 49(30) FOR FIELD r_p2.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) FOR FIELD p_v_p3.
+PARAMETERS p_v_p3 TYPE versn DEFAULT 'YP3'.
+SELECTION-SCREEN POSITION 45.
+PARAMETERS r_p3 RADIOBUTTON GROUP sel.
+SELECTION-SCREEN COMMENT 49(30) FOR FIELD r_p3.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) FOR FIELD p_v_hr.
+PARAMETERS p_v_hr TYPE versn.
+SELECTION-SCREEN POSITION 45.
+PARAMETERS r_hr RADIOBUTTON GROUP sel.
+SELECTION-SCREEN COMMENT 49(30) FOR FIELD r_hr.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK b2.
+
+SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE TEXT-b03.
+PARAMETERS p_resv AS CHECKBOX DEFAULT space.   " Y_PM_MB25_PREISE, Variante STUDENT
+SELECTION-SCREEN END OF BLOCK b3.
+
+" ALV-Anzeigevariante
+SELECTION-SCREEN BEGIN OF BLOCK b4 WITH FRAME.
+PARAMETERS p_layo TYPE char12.
+SELECTION-SCREEN END OF BLOCK b4.
+
+*----------------------------------------------------------------------*
+* Statusmeldungen während der Verarbeitung (SAPGUI-Statusleiste unten
+* links). Rein informativ, ohne Einfluss auf die Verarbeitungslogik -
+* daher als eigenständiges globales FORM, das aus der Klasse und aus
+* dem Ablaufabschnitt per PERFORM angesprochen werden kann.
+*----------------------------------------------------------------------*
+FORM progress USING iv_text TYPE string
+                     iv_pct  TYPE i.
+  CALL FUNCTION 'SAPGUI_PROGRESS_INDICATOR'
+    EXPORTING
+      percentage = iv_pct
+      text       = iv_text.
+ENDFORM.
 
 *----------------------------------------------------------------------*
 * Datenbeschaffung (bei S/4-Umstieg: nur diese Klasse anpassen)
@@ -112,6 +168,13 @@ CLASS lcl_data DEFINITION FINAL.
       IMPORTING iv_kokrs        TYPE kokrs
                 iv_ksgrp        TYPE setleaf-setname
       RETURNING VALUE(rt_kostl) TYPE ty_t_kostl.
+
+    " Offene Lagerreservierungen bewertet: Summe "Wert offen" wird per
+    " ABAP-Memory aus Y_PM_MB25_PREISE (Variante STUDENT) uebernommen,
+    " um eine zweite, abweichende Berechnungslogik auszuschliessen.
+    CLASS-METHODS total_lagerreservierung
+      IMPORTING is_par        TYPE ty_par
+      RETURNING VALUE(rv_wert) TYPE ty_amt.
 
   PRIVATE SECTION.
     CONSTANTS:
@@ -159,12 +222,17 @@ CLASS lcl_data IMPLEMENTATION.
     FIELD-SYMBOLS <ls_row> TYPE ty_out.
 
     CLEAR mt_out.
+    PERFORM progress USING 'Lese Kostenstellen und Buchungen (COSP/COSS)...' 20.
     read_kostenstellen( is_par ).
+    PERFORM progress USING 'Lese Vormerkungen (ZIH_VORMERK)...' 40.
     read_vormerkung( is_par ).
+    PERFORM progress USING 'Lese ausstehende PM-Abrechnung...' 55.
     read_abrechnung( is_par ).
+    PERFORM progress USING 'Ermittle Kostenartenbezeichnungen...' 70.
     add_texts( is_par ).
     SORT mt_out BY kstar.
 
+    PERFORM progress USING 'Berechne Kennzahlen je Kostenart...' 80.
     LOOP AT mt_out ASSIGNING <ls_row>.
       calc_row( EXPORTING iv_perbi   = is_par-perbi
                           iv_plansel = is_par-plansel
@@ -447,24 +515,38 @@ APPEND ls_color TO ls_sum-row_color.
     ENDLOOP.
   ENDMETHOD.
  METHOD read_vormerkung.
-    " Vormerkung ohne Auftrag: voller Wert fließt als Belastung ein.
-    " Vormerkung MIT Auftrag: es fließt nur noch der offene Restbetrag
-    " ein, also Wert abzüglich der tatsächlichen Belastung des Auftrags
-    " (Ist, primäre Kostenarten < 900000). Die tatsächliche Belastung
-    " selbst taucht separat über READ_ABRECHNUNG (ausst. PM Abr.) auf,
-    " sofern die Auftragsnummer im Selektionsbereich S_AUFNR liegt - in
-    " Summe ergibt das wieder den ursprünglich vorgemerkten Wert.
-    " Beispiel: Vormerkung 50.000, Auftragsbelastung 30.576
-    "        -> Rest-Vormerkung 19.424.
-    DATA: lt_vm    TYPE STANDARD TABLE OF zih_vormerk,
-          lt_objnr TYPE STANDARD TABLE OF j_objnr,
-          lt_cosp  TYPE STANDARD TABLE OF cosp,
-          lv_objnr TYPE j_objnr,
-          lv_auf   TYPE ty_amt,
-          lv_rest  TYPE ty_amt,
-          lr_row   TYPE REF TO ty_out.
-    FIELD-SYMBOLS: <ls_vm>   TYPE zih_vormerk,
-                   <ls_cosp> TYPE cosp.
+    " Vormerkung ohne Referenz: voller Wert fließt als Belastung ein.
+    " Vormerkung mit Auftrag: Abzug der realisierten Auftragsbelastung.
+    " Vormerkung mit Bestellung: Abzug der realisierten Istbelastung
+    " der konkreten Bestellposition EBELN/EBELP aus COEP.
+    " BANF- und Bestellobligo bleiben davon unberührt.
+
+    TYPES: BEGIN OF ty_poref,
+             ebeln TYPE ebeln,
+             ebelp TYPE ebelp,
+           END OF ty_poref,
+           BEGIN OF ty_poist,
+             kokrs  TYPE coep-kokrs,
+             belnr  TYPE coep-belnr,
+             buzei  TYPE coep-buzei,
+             ebeln  TYPE coep-ebeln,
+             ebelp  TYPE coep-ebelp,
+             wkgbtr TYPE coep-wkgbtr,
+           END OF ty_poist.
+
+    DATA: lt_vm     TYPE STANDARD TABLE OF zih_vormerk,
+          lt_objnr  TYPE STANDARD TABLE OF j_objnr,
+          lt_cosp   TYPE STANDARD TABLE OF cosp,
+          lt_poref  TYPE STANDARD TABLE OF ty_poref,
+          lt_poist  TYPE STANDARD TABLE OF ty_poist,
+          lv_objnr  TYPE j_objnr,
+          lv_belast TYPE ty_amt,
+          lv_rest   TYPE ty_amt,
+          lr_row    TYPE REF TO ty_out.
+
+    FIELD-SYMBOLS: <ls_vm>    TYPE zih_vormerk,
+                   <ls_cosp>  TYPE cosp,
+                   <ls_poist> TYPE ty_poist.
 
     SELECT * FROM zih_vormerk INTO TABLE lt_vm
       WHERE gjahr = is_par-gjahr.
@@ -472,7 +554,7 @@ APPEND ls_color TO ls_sum-row_color.
       RETURN.
     ENDIF.
 
-    " Ist der Vormerk-Aufträge (primäre Kostenarten < 900000)
+    " Ist der referenzierten PM-Aufträge
     LOOP AT lt_vm ASSIGNING <ls_vm> WHERE aufnr IS NOT INITIAL.
       APPEND |OR{ <ls_vm>-aufnr }| TO lt_objnr.
     ENDLOOP.
@@ -490,18 +572,56 @@ APPEND ls_color TO ls_sum-row_color.
           AND kstar < '0000900000'.
     ENDIF.
 
+    " Referenzierte Bestellpositionen sammeln
+    LOOP AT lt_vm ASSIGNING <ls_vm>
+      WHERE aufnr IS INITIAL
+        AND ebeln IS NOT INITIAL
+        AND ebelp IS NOT INITIAL.
+      APPEND VALUE #( ebeln = <ls_vm>-ebeln
+                      ebelp = <ls_vm>-ebelp ) TO lt_poref.
+    ENDLOOP.
+    SORT lt_poref BY ebeln ebelp.
+    DELETE ADJACENT DUPLICATES FROM lt_poref COMPARING ebeln ebelp.
+
+    " Bereits realisierte Istbelastung der Bestellpositionen
+    IF lt_poref IS NOT INITIAL.
+      SELECT kokrs belnr buzei ebeln ebelp wkgbtr
+        FROM coep INTO TABLE lt_poist
+        FOR ALL ENTRIES IN lt_poref
+        WHERE kokrs = is_par-kokrs
+          AND gjahr = is_par-gjahr
+          AND perio <= is_par-perbi
+          AND wrttp = c_wrttp_ist
+          AND versn = c_versn_ist
+          AND ebeln = lt_poref-ebeln
+          AND ebelp = lt_poref-ebelp
+          AND kstar < '0000900000'.
+    ENDIF.
+
     LOOP AT lt_vm ASSIGNING <ls_vm>.
-      CLEAR lv_auf.
+      CLEAR lv_belast.
+
       IF <ls_vm>-aufnr IS NOT INITIAL.
         lv_objnr = |OR{ <ls_vm>-aufnr }|.
-        LOOP AT lt_cosp ASSIGNING <ls_cosp> WHERE objnr = lv_objnr.
-          lv_auf = lv_auf
-            + periodsum( is_cosp = <ls_cosp> iv_von = 1 iv_bis = is_par-perbi ).
+        LOOP AT lt_cosp ASSIGNING <ls_cosp>
+          WHERE objnr = lv_objnr.
+          lv_belast = lv_belast
+            + periodsum( is_cosp = <ls_cosp>
+                         iv_von  = 1
+                         iv_bis  = is_par-perbi ).
+        ENDLOOP.
+
+      ELSEIF <ls_vm>-ebeln IS NOT INITIAL
+         AND <ls_vm>-ebelp IS NOT INITIAL.
+        LOOP AT lt_poist ASSIGNING <ls_poist>
+          WHERE ebeln = <ls_vm>-ebeln
+            AND ebelp = <ls_vm>-ebelp.
+          lv_belast = lv_belast + <ls_poist>-wkgbtr.
         ENDLOOP.
       ENDIF.
 
-      " Rest-Vormerkung = MAX( 0; Wert - Ist Auftrag )
-      lv_rest = <ls_vm>-wert - lv_auf.
+      " Rest-Vormerkung = MAX( 0; Wert - realisierte Istbelastung )
+      lv_rest = <ls_vm>-wert - lv_belast.
       IF lv_rest < 0.
         lv_rest = 0.
       ENDIF.
@@ -558,6 +678,38 @@ APPEND ls_color TO ls_sum-row_color.
     ENDIF.
   ENDMETHOD.
 
+METHOD total_lagerreservierung.
+  " Uebernimmt die in Y_PM_MB25_PREISE (Variante STUDENT) bereits
+  " berechnete Summe "Wert offen" per ABAP-Memory - unabhaengig davon,
+  " ob der Report als ALV Grid oder klassische Liste anzeigt (ALV Grid
+  " Control schreibt NICHT in die klassische Listen-Memory, daher war
+  " der fruehere Ansatz ueber LIST_FROM_MEMORY/LIST_TO_ASCI untauglich).
+  DATA lv_wert TYPE bseg-dmbtr.
+
+  CLEAR rv_wert.
+
+  SELECT SINGLE mandt FROM varid INTO @DATA(lv_dummy)
+    WHERE report  = 'Y_PM_MB25_PREISE'
+      AND variant = 'STUDENT'.
+  IF sy-subrc <> 0.
+    RETURN.
+  ENDIF.
+
+  FREE MEMORY ID 'Y_PM_MB25_PREISE_SUM'.
+
+  SUBMIT y_pm_mb25_preise
+    USING SELECTION-SET 'STUDENT'
+    EXPORTING LIST TO MEMORY
+    AND RETURN.
+
+  IMPORT wert_summe = lv_wert FROM MEMORY ID 'Y_PM_MB25_PREISE_SUM'.
+  IF sy-subrc = 0.
+    rv_wert = lv_wert.
+  ENDIF.
+
+  FREE MEMORY ID 'Y_PM_MB25_PREISE_SUM'.
+ENDMETHOD.
+
 ENDCLASS.
 
 *----------------------------------------------------------------------*
@@ -566,15 +718,32 @@ ENDCLASS.
 CLASS lcl_alv DEFINITION FINAL.
   PUBLIC SECTION.
     CLASS-METHODS show
-      IMPORTING iv_title TYPE lvc_title
-      CHANGING  ct_out   TYPE ty_t_out.
+      IMPORTING iv_title    TYPE lvc_title
+                iv_lagerres TYPE ty_amt OPTIONAL
+                iv_layout   TYPE char12 OPTIONAL
+      CHANGING  ct_out      TYPE ty_t_out.
+
+    " Doppelklick auf VERFUEGBAR/VERFUEGT: Popup mit Zusammensetzung
+    CLASS-METHODS on_double_click FOR EVENT double_click OF cl_salv_events_table
+      IMPORTING row column.
   PRIVATE SECTION.
+    TYPES: BEGIN OF ty_breakdown,
+             bezeichnung TYPE string,
+             betrag      TYPE ty_amt,
+           END OF ty_breakdown,
+           ty_t_breakdown TYPE STANDARD TABLE OF ty_breakdown WITH DEFAULT KEY.
+
+    " Zuletzt angezeigte Tabelle, für die Zeilenzuordnung im Event-Handler
+    CLASS-DATA gt_out TYPE ty_t_out.
+
     CLASS-METHODS txt
       IMPORTING io_cols   TYPE REF TO cl_salv_columns_table
                 iv_name   TYPE lvc_fname
                 iv_short  TYPE scrtext_s
                 iv_medium TYPE scrtext_m
                 iv_long   TYPE scrtext_l.
+    CLASS-METHODS show_breakdown
+      IMPORTING is_row TYPE ty_out.
 ENDCLASS.
 
 CLASS lcl_alv IMPLEMENTATION.
@@ -589,6 +758,9 @@ CLASS lcl_alv IMPLEMENTATION.
         cl_salv_table=>factory( IMPORTING r_salv_table = lo_alv
                                 CHANGING  t_table      = ct_out ).
 
+        gt_out = ct_out.
+        SET HANDLER lcl_alv=>on_double_click FOR lo_alv->get_event( ).
+
         lo_alv->get_functions( )->set_all( abap_true ).
         lo_alv->get_display_settings( )->set_list_header( iv_title ).
         lo_alv->get_display_settings( )->set_striped_pattern( abap_true ).
@@ -597,6 +769,10 @@ CLASS lcl_alv IMPLEMENTATION.
         ls_key-report = sy-repid.
         lo_layout->set_key( ls_key ).
         lo_layout->set_save_restriction( if_salv_c_layout=>restrict_none ).
+
+        IF iv_layout IS NOT INITIAL.
+          lo_layout->set_initial_layout( iv_layout ).
+        ENDIF.
 
         lo_cols = lo_alv->get_columns( ).
         lo_cols->set_optimize( abap_true ).
@@ -621,6 +797,29 @@ CLASS lcl_alv IMPLEMENTATION.
         txt( io_cols = lo_cols iv_name = 'VERFUEGBAR' iv_short = 'Verfügbar' iv_medium = 'Verfügbar'            iv_long = 'Verfügbar ggü. Plan/Prognose' ).
         txt( io_cols = lo_cols iv_name = 'VERF_PCT'   iv_short = '% verf.'   iv_medium = '% Verfügbar'          iv_long = '% Verfügbar' ).
 
+        " Fußzeile analog Excel-Blatt Kostenverfolgung (Zeilen 27/28):
+        " Q26 "Plan-Ist-Differenz aus beauftragten Wartungsplänen" fehlt
+        " bewusst - das ist Stufe 2 (StörmeldePlan/IW38-Plankosten) und
+        " hier noch nicht umgesetzt. Die "Verfügbar unter Berück-
+        " sichtigung..."-Zeile ist deshalb nur ein Zwischenstand ohne
+        " diesen Anteil und ausdrücklich so beschriftet.
+        DATA(lv_verf_ges) = VALUE ty_amt( ).
+        IF lines( ct_out ) > 0.
+          lv_verf_ges = ct_out[ lines( ct_out ) ]-verfuegbar.
+        ENDIF.
+
+        DATA(lo_end) = NEW cl_salv_form_layout_grid( ).
+        lo_end->create_label( row = 1 column = 1
+          text = 'Vorgemerkte Lagerreservierung:' ).
+        lo_end->create_text( row = 1 column = 2
+          text = |{ iv_lagerres NUMBER = USER } EUR| ).
+        lo_end->create_label( row = 2 column = 1
+          text = 'Verfügbar unter Berücksichtigung Lagerreservierung' &&
+                 ' ' ).
+        lo_end->create_text( row = 2 column = 2
+          text = |{ lv_verf_ges - iv_lagerres NUMBER = USER } EUR| ).
+        lo_alv->set_end_of_list( lo_end ).
+
         lo_alv->display( ).
 
       CATCH cx_root INTO DATA(lx_root).
@@ -637,6 +836,42 @@ CLASS lcl_alv IMPLEMENTATION.
         lo_col->set_long_text( iv_long ).
       CATCH cx_salv_not_found.
         RETURN.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD on_double_click.
+    CHECK column = 'VERFUEGBAR' OR column = 'VERFUEGT'.
+    DATA ls_row TYPE ty_out.
+    READ TABLE gt_out INTO ls_row INDEX row.
+    CHECK sy-subrc = 0.
+    show_breakdown( ls_row ).
+  ENDMETHOD.
+
+  METHOD show_breakdown.
+    DATA: lo_pop  TYPE REF TO cl_salv_table,
+          lt_bd   TYPE ty_t_breakdown.
+
+    lt_bd = VALUE #(
+      ( bezeichnung = 'IST lfd. Jahr'                betrag = is_row-ist_lfd )
+      ( bezeichnung = 'Obligo'                        betrag = is_row-obligo )
+      ( bezeichnung = 'ausst. PM-Abrechnung'          betrag = is_row-ausst_abr )
+      ( bezeichnung = 'Vormerkung'                    betrag = is_row-vormerk )
+      ( bezeichnung = '= IST Verfügt'                 betrag = is_row-verfuegt )
+      ( bezeichnung = 'Plan/Prognose gewählt'         betrag = is_row-plan_sel )
+      ( bezeichnung = '= Verfügbar'                   betrag = is_row-verfuegbar ) ).
+
+    TRY.
+        cl_salv_table=>factory( EXPORTING list_display = abap_false
+                                 IMPORTING r_salv_table = lo_pop
+                                 CHANGING  t_table      = lt_bd ).
+        lo_pop->get_display_settings( )->set_list_header(
+          |Zusammensetzung Verfügbar: { is_row-ktext }| ).
+        lo_pop->get_columns( )->set_optimize( abap_true ).
+        lo_pop->set_screen_popup( start_column = 10 end_column = 80
+                                  start_line   = 5  end_line   = 15 ).
+        lo_pop->display( ).
+      CATCH cx_root INTO DATA(lx_root).
+        MESSAGE lx_root->get_text( ) TYPE 'S' DISPLAY LIKE 'E'.
     ENDTRY.
   ENDMETHOD.
 
@@ -660,15 +895,18 @@ INITIALIZATION.
     ( low = '000000400000' high = '000000599999' )
     ( low = '000000900000' high = '000000999999' ) ).
 
-AT SELECTION-SCREEN OUTPUT.
-  " Radiobuttons Plan/Prognose ausblenden (NO-DISPLAY ist bei
-  " RADIOBUTTON GROUP nicht erlaubt, daher über MODIF ID/LOOP AT SCREEN)
-  LOOP AT SCREEN.
-    IF screen-group1 = 'RB1'.
-      screen-active = 0.
-      MODIFY SCREEN.
-    ENDIF.
-  ENDLOOP.
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_layo.
+  DATA: ls_layo_key  TYPE salv_s_layout_key,
+        ls_layo_info TYPE salv_s_layout_info.
+
+  ls_layo_key-report = sy-repid.
+  ls_layo_info = cl_salv_layout_service=>f4_layouts(
+    s_key    = ls_layo_key
+    restrict = if_salv_c_layout=>restrict_none ).
+
+  IF ls_layo_info-layout IS NOT INITIAL.
+    p_layo = ls_layo_info-layout.
+  ENDIF.
 
 AT SELECTION-SCREEN.
   IF p_perbi < 1 OR p_perbi > 12.
@@ -684,11 +922,15 @@ START-OF-SELECTION.
         gv_msg   TYPE string,
         gv_title TYPE lvc_title.
 
+  PERFORM progress USING 'Bereite Selektionsparameter auf...' 5.
+
   gs_par-kokrs   = p_kokrs.
   gs_par-gjahr   = p_gjahr.
   gs_par-perbi   = p_perbi.
   gs_par-r_kostl = s_kostl[].
   IF p_ksgrp IS NOT INITIAL.
+    gv_msg = |Löse Kostenstellengruppe { p_ksgrp } auf...|.
+    PERFORM progress USING gv_msg 10.
     gt_ksgrp = lcl_data=>expand_ksgruppe( iv_kokrs = p_kokrs
                                           iv_ksgrp = p_ksgrp ).
     IF gt_ksgrp IS INITIAL.
@@ -714,6 +956,7 @@ START-OF-SELECTION.
     WHEN r_hr. gs_par-plansel = 'HR'.
   ENDCASE.
 
+  PERFORM progress USING 'Lese und verdichte IH-Kostendaten...' 15.
   CREATE OBJECT go_data.
   gt_out = go_data->run( gs_par ).
 
@@ -723,5 +966,32 @@ START-OF-SELECTION.
   ENDIF.
 
   gv_title = |IH-Kostenverfolgung { p_gjahr }, Periode 1-{ gs_par-perbi }, KS-Gruppe { p_ksgrp }|.
-  lcl_alv=>show( EXPORTING iv_title = gv_title
-                 CHANGING  ct_out   = gt_out ).
+  PERFORM progress USING 'Ermittle offene Lagerreservierungen...' 90.
+  DATA(gv_lagerres) = lcl_data=>total_lagerreservierung( gs_par ).
+  PERFORM progress USING 'Baue ALV-Ausgabe auf...' 95.
+  lcl_alv=>show( EXPORTING iv_title    = gv_title
+                           iv_lagerres = gv_lagerres
+                           iv_layout   = p_layo
+                 CHANGING  ct_out      = gt_out ).
+
+  " Offene Lagerreservierungen (vormals Excel-Blatt YMB25): bewusst als
+  " eigenständige Detailliste über den bestehenden, separat gepflegten
+  " Report aufgerufen statt die Werte in die obige Kostenart-Tabelle
+  " einzurechnen - eine belastbare Zuordnung Material -> Kostenart wäre
+  " nur über die Kontenfindung (OBYC) ableitbar und ist noch ungeklärt
+  " (siehe Offene Punkte in der technischen Dokumentation).
+  IF p_resv = abap_true.
+    " Reine Tabellenprüfung statt Funktionsbaustein, um kein Risiko
+    " durch eine abweichende Schnittstelle von RS_VARIANT_EXISTS
+    " einzugehen (dort zuvor CALL_FUNCTION_CONFLICT_TYPE).
+    SELECT SINGLE mandt FROM varid INTO @DATA(lv_dummy)
+      WHERE report  = 'Y_PM_MB25_PREISE'
+        AND variant = 'STUDENT'.
+    IF sy-subrc = 0.
+      SUBMIT y_pm_mb25_preise
+        USING SELECTION-SET 'STUDENT'
+        AND RETURN.
+    ELSE.
+      MESSAGE 'Variante STUDENT zu Y_PM_MB25_PREISE nicht gefunden' TYPE 'S' DISPLAY LIKE 'E'.
+    ENDIF.
+  ENDIF.
