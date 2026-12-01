@@ -1,0 +1,130 @@
+*&---------------------------------------------------------------------*
+*& Report Y_IH_BUDGET_REFRESH
+*&---------------------------------------------------------------------*
+*& Berechnet die Kennzahlen des IH-Budget-Dashboards und legt sie im
+*& Zwischenspeicher ab (ZCL_IH_BUDGET_CACHE). Als Hintergrundjob einplanen
+*& (SM36).
+*&
+*& Parameter:
+*&   P_GJAHR / P_PERBI  leer = aktuelles Jahr / aktueller Monat. Genau diese
+*&                      Auswahl zeigt das Dashboard, wenn Jahr und Periode
+*&                      dort leer bleiben.
+*&   P_PLAN             Planversion PL (Standard), P1, P2, P3, HR
+*&   P_WP               Wartungskosten für das Jahr mit berechnen
+*&   P_BR               Bereiche/Kostenstellen (Pumpwerke, Kläranlagen) mit berechnen
+*&   P_ALLE             zusätzlich die Perioden 1 bis P_PERBI-1 des Jahres
+*&                      berechnen, aber NUR die, für die noch nichts
+*&                      gespeichert ist (Vormonate ändern sich kaum)
+*&
+*& Empfohlene Jobs:
+*&   1. Laufend (z. B. alle 30 Minuten): alle Parameter leer, P_WP an
+*&   2. Nachts einmal:                   zusätzlich P_ALLE an
+*&   Das Intervall muss deutlich größer sein als die Laufzeit.
+*&---------------------------------------------------------------------*
+REPORT y_ih_budget_refresh.
+
+PARAMETERS: p_gjahr TYPE gjahr,
+            p_perbi TYPE i,
+            p_plan  TYPE char2 DEFAULT 'PL',
+            p_wp    AS CHECKBOX DEFAULT 'X',
+            p_br    AS CHECKBOX DEFAULT 'X',
+            p_alle  AS CHECKBOX DEFAULT space.
+
+START-OF-SELECTION.
+  DATA(lv_gjahr) = COND gjahr( WHEN p_gjahr IS INITIAL
+                               THEN sy-datum(4) ELSE p_gjahr ).
+  DATA(lv_perbi) = COND i( WHEN p_perbi IS INITIAL
+                           THEN CONV i( sy-datum+4(2) ) ELSE p_perbi ).
+  DATA(lv_plan)  = p_plan.
+  TRANSLATE lv_plan TO UPPER CASE.
+
+  IF lv_perbi < 1 OR lv_perbi > 12.
+    WRITE: / 'Periode ungültig:', lv_perbi.
+    RETURN.
+  ENDIF.
+  IF lv_plan <> 'PL' AND lv_plan <> 'P1' AND lv_plan <> 'P2'
+     AND lv_plan <> 'P3' AND lv_plan <> 'HR'.
+    WRITE: / 'Planauswahl ungültig:', lv_plan.
+    RETURN.
+  ENDIF.
+
+  DATA: lv_msg  TYPE string,
+        lv_info TYPE string,
+        lv_lw   TYPE string,
+        lv_json TYPE string.
+
+  GET TIME STAMP FIELD DATA(lv_t0).
+
+  " Perioden: nur die gewählte, oder (P_ALLE) 1 bis gewählte
+  DATA(lv_von) = COND i( WHEN p_alle = abap_true THEN 1 ELSE lv_perbi ).
+  DO lv_perbi - lv_von + 1 TIMES.
+    DATA(lv_p) = lv_von + sy-index - 1.
+
+    " Vormonate nur berechnen, wenn noch nichts gespeichert ist
+    IF lv_p < lv_perbi
+       AND zcl_ih_budget_cache=>is_cached( iv_gjahr   = lv_gjahr
+                                           iv_perbi   = lv_p
+                                           iv_plansel = lv_plan ) = abap_true.
+      WRITE: / 'Budget', lv_gjahr, lv_p, lv_plan, 'bereits gespeichert, übersprungen'.
+      CONTINUE.
+    ENDIF.
+
+    lv_json = zcl_ih_budget_cache=>refresh_budget(
+                iv_gjahr   = lv_gjahr
+                iv_perbi   = lv_p
+                iv_plansel = lv_plan ).
+    FIND REGEX '"lagerresInfo":"([^"]*)"' IN lv_json SUBMATCHES lv_info.
+    FIND REGEX '"lagerres":(-?[0-9.]+|null)' IN lv_json SUBMATCHES lv_lw.
+    IF lv_json CP '{"generatedAt"*' AND lv_json NS '"lagerres":null'.
+      WRITE: / 'Budget', lv_gjahr, lv_p, lv_plan,
+               'gespeichert, Länge', strlen( lv_json ).
+      WRITE: / '  Lagerreservierung:', lv_lw, '-', lv_info.
+      IF lv_lw = '0.00'.
+        WRITE: / '  ACHTUNG: Lagerreservierung = 0. Im Hintergrund oft ein Berechtigungsthema des Jobbenutzers.'.
+      ENDIF.
+    ELSEIF lv_json CP '{"generatedAt"*'.
+      WRITE: / 'Budget', lv_gjahr, lv_p, lv_plan,
+               'NICHT gespeichert: Lagerreservierung nicht ermittelt.'.
+      WRITE: / '  Grund:', lv_info.
+    ELSE.
+      lv_msg = lv_json.
+      IF strlen( lv_msg ) > 200.
+        lv_msg = lv_msg(200).
+      ENDIF.
+      WRITE: / 'Budget', lv_gjahr, lv_p, 'FEHLER:', lv_msg.
+    ENDIF.
+
+    IF p_br = abap_true.
+      lv_json = zcl_ih_budget_cache=>refresh_bereiche(
+                  iv_gjahr   = lv_gjahr
+                  iv_perbi   = lv_p
+                  iv_plansel = lv_plan ).
+      IF lv_json CP '{"generatedAt"*'.
+        WRITE: / 'Bereiche/Kostenstellen', lv_gjahr, lv_p,
+                 'gespeichert, Länge', strlen( lv_json ).
+      ELSE.
+        lv_msg = lv_json.
+        IF strlen( lv_msg ) > 200.
+          lv_msg = lv_msg(200).
+        ENDIF.
+        WRITE: / 'Bereiche/Kostenstellen', lv_gjahr, lv_p, 'FEHLER:', lv_msg.
+      ENDIF.
+    ENDIF.
+  ENDDO.
+
+  IF p_wp = abap_true.
+    lv_json = zcl_ih_budget_cache=>refresh_wartung( lv_gjahr ).
+    IF lv_json CP '{"generatedAt"*'.
+      WRITE: / 'Wartungskosten', lv_gjahr, 'gespeichert, Länge', strlen( lv_json ).
+    ELSE.
+      lv_msg = lv_json.
+      IF strlen( lv_msg ) > 200.
+        lv_msg = lv_msg(200).
+      ENDIF.
+      WRITE: / 'Wartungskosten:', lv_msg.
+    ENDIF.
+  ENDIF.
+
+  GET TIME STAMP FIELD DATA(lv_t1).
+  DATA(lv_sek) = cl_abap_tstmp=>subtract( tstmp1 = lv_t1 tstmp2 = lv_t0 ).
+  WRITE: / 'Laufzeit in Sekunden:', lv_sek.
